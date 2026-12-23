@@ -33,12 +33,22 @@ public final class SettingsActivity extends Screen {
     /** Display text for a voice chip. Only the label carries the note; the stored value stays the bare id. */
     static String voiceLabel(String provider,String id){
         if(Config.OPENAI.equals(provider)){
+            if("bailin".equals(id))return "bailin · 中文女声";
+            if("tanyang".equals(id))return "tanyang · 中文男声";
             if("marin".equals(id))return "marin · 推荐女声";
             if("cedar".equals(id))return "cedar · 推荐男声";
             if("stone".equals(id))return "stone · 沉稳男声";
             if("pearl".equals(id))return "pearl · 清亮柔和";
             if("willow".equals(id))return "willow · 温婉松弛";
             if("vesper".equals(id))return "vesper · 低沉磁性";
+            if("senda".equals(id))return "senda · 西语女声";
+            if("lino".equals(id))return "lino · 西语男声";
+            if("aabha".equals(id))return "aabha · 印英女声";
+            if("sandeul".equals(id))return "sandeul · 韩语";
+            if("yaz".equals(id))return "yaz · 土语女声";
+            if("orkun".equals(id))return "orkun · 土语男声";
+            if("yomna".equals(id))return "yomna · 阿语女声";
+            if("nader".equals(id))return "nader · 阿语男声";
         }else if(Config.QWEN.equals(provider)){
             if("Cherry".equals(id))return "Cherry · 温柔女声";
             if("Serena".equals(id))return "Serena · 亲切知性";
@@ -67,7 +77,10 @@ public final class SettingsActivity extends Screen {
         final List<TextView> voiceChips=new ArrayList<>();
         final List<String[]> presets=new ArrayList<>();
         final List<TextView> presetChips=new ArrayList<>();
-        String voice;
+        final LinearLayout live12Box;
+        final List<TextView> eagernessChips=new ArrayList<>();
+        final Switch includeAudio;
+        String voice,eagerness;
         Button listen;
         ProviderFields(LinearLayout parent,String provider,boolean live){
             this.provider=provider;
@@ -100,7 +113,7 @@ public final class SettingsActivity extends Screen {
             switch(provider){
                 case Config.OPENAI -> {
                     presets.add(new String[]{"全双工旗舰 "+Config.DEFAULT_MODEL,Config.DEFAULT_MODEL});
-                    presets.add(new String[]{"标准 Live gpt-live-1","gpt-live-1"});
+                    presets.add(new String[]{"稳定版 "+Config.LIVE_11_MODEL,Config.LIVE_11_MODEL});
                     presets.add(new String[]{"旧版兼容 "+Config.REALTIME_MODEL,Config.REALTIME_MODEL});
                 }
                 case Config.QWEN -> {
@@ -124,7 +137,10 @@ public final class SettingsActivity extends Screen {
                 model.addTextChangedListener(new TextWatcher(){
                     public void beforeTextChanged(CharSequence s,int a,int b,int c){}
                     public void onTextChanged(CharSequence s,int a,int b,int c){}
-                    public void afterTextChanged(Editable s){markPresets();markVoices();}
+                    public void afterTextChanged(Editable s){
+                        if(previewFields==ProviderFields.this)stopPreview();
+                        markPresets();markVoices();
+                    }
                 });
                 markPresets();
             }
@@ -151,7 +167,7 @@ public final class SettingsActivity extends Screen {
                 box.addView(urlWrap,wide());
 
                 fieldTitle(box,"音色");
-                if(Config.OPENAI.equals(provider))note(box,"API 推荐试听 marin / cedar / stone。");
+                if(Config.OPENAI.equals(provider))note(box,"1.2 原生中文推荐试听 bailin / tanyang，通用推荐 marin / cedar / stone。");
                 String[] options=Config.voices(provider);
                 String saved=config.voice(provider);
                 voice=Arrays.asList(options).contains(saved)?saved:options[0];
@@ -163,6 +179,35 @@ public final class SettingsActivity extends Screen {
                     });
                     chip.setTag(id);voiceChips.add(chip);
                 }
+                if(Config.OPENAI.equals(provider)){
+                    live12Box=column();
+                    fieldTitle(live12Box,"接话积极度（gpt-live-1.2 专属）");
+                    eagerness=config.speechEagerness();
+                    Flow eagerFlow=flow(live12Box,8,8);
+                    String[][] eagerOpts={
+                            {"low","稳重防抢话 · low"},
+                            {"medium","均衡自然 · medium"},
+                            {"high","敏捷快接 · high"}
+                    };
+                    for(String[] opt:eagerOpts){
+                        String val=opt[0];
+                        TextView c=chip(eagerFlow,opt[1],()->{
+                            eagerness=val;
+                            markEagerness();
+                        });
+                        c.setTag(val);
+                        eagernessChips.add(c);
+                    }
+                    markEagerness();
+                    note(live12Box,"报取件码或长号码建议选稳重或均衡，避免对方停顿喘气时过早插话。");
+                    includeAudio=switchRow(live12Box,"原声辅助后台判别（1.2 专属）",
+                            "将来电原声同步传给后台委托模型，更准识别 AI 推销腔与催收语气",null);
+                    includeAudio.setChecked(config.includeInputAudio());
+                    box.addView(live12Box,wide());
+                }else{
+                    live12Box=null;
+                    includeAudio=null;
+                }
                 markVoices();
                 LinearLayout actions=row(box);((LinearLayout.LayoutParams)actions.getLayoutParams()).topMargin=dp(16);
                 listen=button(null,"▶ 试听当前音色",Tone.TONAL,()->togglePreview(this));
@@ -172,18 +217,33 @@ public final class SettingsActivity extends Screen {
             }else{
                 baseUrl=null;
                 voice=null;
+                live12Box=null;
+                includeAudio=null;
             }
         }
+        void markEagerness(){
+            for(TextView c:eagernessChips)chip(c,c.getTag().equals(eagerness));
+        }
         void markPresets(){
-            String current=model.getText().toString().trim();
+            String raw=model.getText().toString().trim();
+            String current=Config.OPENAI.equals(provider)?Config.canonicalOpenAiModel(raw):raw;
             for(int i=0;i<presets.size();i++)chip(presetChips.get(i),presets.get(i)[1].equals(current));
         }
         void markVoices(){
-            boolean legacy=Config.OPENAI.equals(provider) && !model.getText().toString().trim().startsWith("gpt-live");
-            var allowed=Arrays.asList(Config.REALTIME_VOICES);
-            if(legacy && !allowed.contains(voice))voice="marin";
+            if(Config.OPENAI.equals(provider)){
+                String currentModel=model.getText().toString().trim();
+                boolean live12=Config.supportsLive12Features(currentModel);
+                if(live12Box!=null)live12Box.setVisibility(live12?View.VISIBLE:View.GONE);
+                var allowed=Arrays.asList(Config.allowedOpenAiVoices(currentModel));
+                voice=Config.compatibleVoice(provider,currentModel,voice);
+                for(TextView chip:voiceChips){
+                    chip.setVisibility(allowed.contains(chip.getTag())?View.VISIBLE:View.GONE);
+                    chip(chip,chip.getTag().equals(voice));
+                }
+                return;
+            }
             for(TextView chip:voiceChips){
-                chip.setVisibility(!legacy || allowed.contains(chip.getTag())?View.VISIBLE:View.GONE);
+                chip.setVisibility(View.VISIBLE);
                 chip(chip,chip.getTag().equals(voice));
             }
         }
@@ -231,6 +291,12 @@ public final class SettingsActivity extends Screen {
             if(resourceId!=null){
                 String rid=resourceId.getText().toString().trim();
                 edit.putString(Config.field(provider,"resourceId"),rid.isEmpty()?Config.DOUBAO_RESOURCE_ID:rid);
+            }
+            if(Config.OPENAI.equals(provider) && eagerness!=null){
+                edit.putString(Config.field(provider,"speechEagerness"),Config.normalizedSpeechEagerness(eagerness));
+            }
+            if(Config.OPENAI.equals(provider) && includeAudio!=null){
+                edit.putBoolean(Config.field(provider,"includeInputAudio"),includeAudio.isChecked());
             }
             return true;
         }

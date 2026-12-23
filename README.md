@@ -1,10 +1,10 @@
 **简体中文** | [English](./README_EN.md) | [更新日志 / Release Notes](./CHANGELOG.md)
 
-# 来电代接（Phone Receptionist）v2.0.1
+# 来电代接（Phone Receptionist）v2.0.2
 
 ![Android](https://img.shields.io/badge/Android-14%2B%20(SDK%2034--36)-3DDC84?logo=android&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
-![Release](https://img.shields.io/badge/Release-v2.0.1-brightgreen)
+![Release](https://img.shields.io/badge/Release-v2.0.2-brightgreen)
 
 > **专为在中国大陆日常使用港版 / 美版 / 日版 / 国际版 Android 手机的用户打造的开源端侧 AI 来电代接与防骚扰操控舱。**
 
@@ -28,14 +28,14 @@
 | **阿里云百炼（Qwen-Omni-Realtime）** | WebSocket 全双工实时音频 | ✅ | `qwen3.8-omni-flash-realtime` | DashScope API Key（可选专属工作空间 Base URL） |
 | **字节火山引擎·豆包（Doubao Realtime）** | V3 二进制全双工协议 | ✅ | `volc.speech.dialog` | App ID + Access Key + Resource ID |
 | **小米 MiMo 开放平台** | ASR + 推理 + 流式 PCM TTS | ✅ | `mimo-v2.6-flash` / `mimo-v2.5-asr` / `mimo-v2.5-tts` | MiMo API Key |
-| **OpenAI Live / Realtime** | WebSocket 实时语音 + Responses 工具 | 需代理 / 中转 | `gpt-live-1.1` / `gpt-realtime-2.1` | OpenAI API Key（支持自定义 Base URL） |
+| **OpenAI Live / Realtime** | WebSocket 实时语音 + Responses 工具 | 需代理 / 中转 | `gpt-live-1.2` / `gpt-live-1.1` / `gpt-realtime-2.1` | OpenAI API Key（支持自定义 Base URL） |
 | **Google Gemini Live** | 原生音频 WebSocket | 需代理 / 中转 | `gemini-2.5-flash-native-audio-preview-12-2025` | Gemini API Key（支持自定义 Base URL） |
 
 > 💡 **智能指导胶囊 & 通话总结联动直连**：当你选择百炼、小米 MiMo 或配置了 DeepSeek Key 时，来电中的「一键指导胶囊」与挂断后的通话摘要也会自动走国内直连快速通道，无需单配两套海外/国内 Key。
 
 ---
 
-## 核心特性（v2.0.1）
+## 核心特性（v2.0.2）
 
 - **海内外五大实时语音引擎 + 响铃 0ms 瞬时预连**：
   - 覆盖阿里云百炼、字节豆包、小米 MiMo、OpenAI、Google Gemini 五大实时语音方案；来电响铃第一时间后台并发预连模型，点击接管零冷启动等待。
@@ -69,7 +69,7 @@
 
 ## 快速上手
 
-1. 下载并安装 Release 中的 `PhoneReceptionist-v2.0.1.apk`（最低 Android 14 / SDK 34）。
+1. 下载并安装 Release 中的 `PhoneReceptionist-v2.0.2.apk`（最低 Android 14 / SDK 34）。
 2. 安装并启动 **[Shizuku](https://shizuku.rikka.app/)**（无线调试或 Root 模式均可）。
 3. 打开「来电代接」首页：
    - 点 **「⚡ 一键配齐防杀与悬浮窗」**，自动授予通话接管、悬浮窗及防杀白名单；

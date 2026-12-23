@@ -165,7 +165,8 @@ public final class PhoneService extends InCallService {
         return new VoiceEngine.CallSettings(new VoiceEngine.Selection(provider,config.model(provider),config.voice(provider)),
                 config.prefs.getString(Config.field(provider,"key"),""),config.rules(),config.greeting(),
                 caller.callerContext(lookup==null?ContactsHelper.Match.UNAVAILABLE:lookup.result),
-                config.baseUrl(provider),config.appId(provider),config.resourceId(provider));
+                config.baseUrl(provider),config.appId(provider),config.resourceId(provider),
+                config.speechEagerness(),config.includeInputAudio());
     }
     /** 0.8.0 live one-tap chips for the current AI call; null while no engine is open. */
     private QuickChips chips;

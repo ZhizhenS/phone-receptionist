@@ -27,8 +27,14 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
     long voicedSamples;
     private String lastRole="",guideError="";
     private int guideNumber,quietSamples=4800;
+    private static final int MAX_RECONNECT_AUDIO_BYTES=240_000;
+    private final Object reconnectAudioLock=new Object();
+    private final ArrayDeque<byte[]> reconnectAudioBuffer=new ArrayDeque<>();
+    private int reconnectAudioBytes;
     private long guideEnd=-1,callerEnd=-1,finishStarted,lastVoice;
-    private boolean previewClose,stopping;
+    private boolean previewClose,stopping,audioDelegationActive,audioDelegationDowngraded,awaitingCallAudio;
+    private volatile boolean reconnecting,captureReconnectAudio;
+    private String activeRules="",savedOpeningInstruction;
     private volatile boolean media;
     private final Runnable abort=this::closeTimedOut;
     void closeTimedOut(){
@@ -49,25 +55,85 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
         String base=resolvedBaseUrl("wss://api.openai.com/v1/live/sessions");
         return new Request.Builder().url(base).header("Authorization","Bearer "+key).build();
     }
+    String resolvedSpeechEagerness(){
+        if(callSettings!=null)return Config.normalizedSpeechEagerness(callSettings.speechEagerness());
+        return config==null?Config.DEFAULT_SPEECH_EAGERNESS:config.speechEagerness();
+    }
+    boolean resolvedIncludeInputAudio(){
+        if(callSettings!=null)return callSettings.includeInputAudio();
+        return config==null || config.includeInputAudio();
+    }
+    private String buildPolicy(String rules){
+        return instructions()+(events.preview()?"":"\n"+HANDOFF+"\n机主偏好："+rules);
+    }
+    private JSONObject buildDelegation(String policy,boolean withCallerAudio)throws JSONException{
+        JSONArray tools=tools(false);
+        for(int i=0;i<tools.length();i++)tools.getJSONObject(i).put("strict",false);
+        JSONObject responses=obj("model",withCallerAudio?Config.LIVE_DELEGATION_AUDIO_MODEL:Config.LIVE_DELEGATION_TEXT_MODEL,
+                "instructions",policy+"\n需要挂断时直接执行 finish_call；不能只记录或口头答复。回传后不重复调用。",
+                "tools",tools,"parallel_tool_calls",false);
+        if(withCallerAudio)responses.put("include_input_audio",true);
+        return obj("type","responses","responses",responses);
+    }
     JSONObject start(String rules)throws JSONException{
-        String policy=instructions()+(events.preview()?"":"\n"+HANDOFF+"\n机主偏好："+rules);
-        JSONObject session=obj("model",selected.model(),"instructions",policy+"\n请等候开场指示再说话。",
-                "store",false,"audio",obj("format",obj("type","audio/pcm","rate",24000),"output",obj("voice",selected.voice())));
+        activeRules=rules==null?"":rules;
+        String policy=buildPolicy(activeRules);
+        String modelId=Config.canonicalOpenAiModel(selected.model());
+        boolean live12=Config.supportsLive12Features(modelId);
+        String safeVoice=Config.compatibleVoice(Config.OPENAI,modelId,selected.voice());
+        JSONObject session=obj("model",modelId,"instructions",policy+"\n请等候开场指示再说话。",
+                "store",false,"audio",obj("format",obj("type","audio/pcm","rate",24000),"output",obj("voice",safeVoice)));
         if(!events.preview()){
-            JSONArray tools=tools(false);
-            for(int i=0;i<tools.length();i++)tools.getJSONObject(i).put("strict",false);
-            session.put("delegation",obj("type","responses","responses",obj("model","gpt-6-luna",
-                    "instructions",policy+"\n需要挂断时直接执行 finish_call；不能只记录或口头答复。回传后不重复调用。",
-                    "tools",tools,"parallel_tool_calls",false)));
+            if(live12)session.put("speech_eagerness",resolvedSpeechEagerness());
+            boolean withCallerAudio=live12 && resolvedIncludeInputAudio() && !audioDelegationDowngraded;
+            audioDelegationActive=withCallerAudio;
+            session.put("delegation",buildDelegation(policy,withCallerAudio));
         }
         return obj("type","session.start","session",session);
     }
     @Override public void onOpen(WebSocket ws,Response response){
         onMain(()->{
-            if(closed)return;
-            try{send(start(events.preview()?"":rules()));}
-            catch(JSONException e){fail("无法配置 GPT-Live");}
+            synchronized(reconnectAudioLock){
+                if(closed || !isCurrentSocket(ws))return;
+                try{send(start(events.preview()?"":rules()));}
+                catch(JSONException e){fail("无法配置 GPT-Live");}
+            }
         });
+    }
+    boolean reopenSession(){
+        return replaceSocket(4000);
+    }
+    private boolean reconnectWithoutAudioDelegation()throws JSONException{
+        audioDelegationActive=false;
+        audioDelegationDowngraded=true;
+        boolean hadMedia;
+        boolean reopened;
+        synchronized(reconnectAudioLock){
+            hadMedia=media;
+            reconnecting=true;
+            captureReconnectAudio=hadMedia || savedOpeningInstruction!=null;
+            reconnectAudioBuffer.clear();
+            reconnectAudioBytes=0;
+            media=false;
+            quietSamples=4800;
+            reopened=reopenSession();
+            if(!reopened){
+                reconnecting=false;
+                captureReconnectAudio=false;
+            }
+        }
+        main.removeCallbacks(silenceClock);
+        if(hadMedia){
+            try{events.interrupt();}catch(Exception ignored){}
+            events.newOutputStream();
+        }
+        if(silenceNumber>0)events.silenceReceipt("silence-"+silenceNumber,false);
+        delegations.clear();calls.clear();stale.clear();waiting.clear();
+        for(String gid:new ArrayList<>(pendingGuides.keySet())){
+            resolveGuidance(gid,null,"会话委托已自动切换，请重发指导");
+        }
+        guideEnd=-1;callerEnd=-1;frameBytes=0;lastRole="";
+        return reopened;
     }
     private boolean instruct(String text,String id)throws JSONException{
         return send(obj("type","session.instructions.append","delegation_id",JSONObject.NULL,"event_id",id,"content",text));
@@ -76,31 +142,47 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
         return "通讯录判断："+currentCallerContext()+"\n现在用普通话只说这句开场白，随后听对方说："+JSONObject.quote(greeting());
     }
     void onMain(Runnable action){main.post(action);}
-    public void speak(String instruction){
+    private boolean sendOpening(String instruction){
         try{
-            if(!instruct(instruction,"opening"))return;
+            if(!instruct(instruction,"opening"))return false;
             media=true;
             if(events.preview()){
                 previewTarget=normalized(events.previewTarget()).codePoints().toArray();
                 previewMatches=new int[previewTarget.length+1];
                 silenceClock.run();
             }
-        }catch(JSONException e){fail("无法发送开场指示");}
+            return true;
+        }catch(JSONException e){
+            fail("无法发送开场指示");
+            return false;
+        }
+    }
+    public void speak(String instruction){
+        synchronized(reconnectAudioLock){
+            if(!events.preview())savedOpeningInstruction=instruction;
+            if(reconnecting){
+                if(!events.preview())captureReconnectAudio=true;
+                return;
+            }
+            sendOpening(instruction);
+        }
     }
     // Live advances on input samples. Bridge the accepted call to its real capture clock.
     public void awaitCallAudio(boolean waiting){
-        if(waiting)silenceClock.run();
+        awaitingCallAudio=waiting;
+        if(waiting){if(!reconnecting)silenceClock.run();}
         else main.removeCallbacks(silenceClock);
     }
     private int silenceNumber;
     @Override public String silenceCommand(){return "silence-"+silenceNumber;}
     @Override public boolean promptSilence(int attempt){
-        if(!ready || closed || stopping || ending)return false;
+        if(!ready || reconnecting || closed || stopping || ending)return false;
         try{return instruct(silencePrompt(attempt),"silence-"+(++silenceNumber));}
         catch(JSONException e){return false;}
     }
     public boolean guide(String text){
         guideError="";
+        if(reconnecting){guideError="正在重连委托会话，请稍候再试";return false;}
         if(text.codePointCount(0,text.length())>200){guideError="请将单条指导精简到 200 字以内";return false;}
         PendingGuide pending=new PendingGuide(++guideNumber,text,Set.copyOf(delegations.keySet()));
         String id="guide-"+pending.sequence();
@@ -109,6 +191,7 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
         pendingGuides.put(id,pending);return true;
     }
     public boolean awaitingGuideAck(){return !pendingGuides.isEmpty();}
+    @Override public boolean silencePausedForGuide(){return reconnecting || awaitingGuideAck();}
     public String guideFailure(){return guideError.isEmpty()?super.guideFailure():guideError;}
     private static boolean voiced(byte[] pcm,int n){
         long energy=0;
@@ -117,7 +200,28 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
     }
     public void input(byte[] pcm,int count){input(pcm,count,true);}
     @Override public void input(byte[] pcm,int count,boolean live){
-        if(!media || closed || count==0)return;
+        if(closed || count<=0)return;
+        synchronized(reconnectAudioLock){
+            if(reconnecting){
+                if(captureReconnectAudio && !events.preview()){
+                    byte[] copy=Arrays.copyOf(pcm,count);
+                    while(!reconnectAudioBuffer.isEmpty() && reconnectAudioBytes+copy.length>MAX_RECONNECT_AUDIO_BYTES){
+                        byte[] dropped=reconnectAudioBuffer.removeFirst();
+                        reconnectAudioBytes-=dropped.length;
+                    }
+                    if(copy.length<=MAX_RECONNECT_AUDIO_BYTES){
+                        reconnectAudioBuffer.addLast(copy);
+                        reconnectAudioBytes+=copy.length;
+                    }
+                }
+                return;
+            }
+            if(!media)return;
+            sendInputAudioLocked(pcm,count,live);
+        }
+    }
+    private void sendInputAudioLocked(byte[] pcm,int count,boolean live){
+        if(!media || closed || count<=0)return;
         try{
             send(obj("type","session.input_audio.append","audio",Base64.getEncoder().encodeToString(
                     count==pcm.length?pcm:Arrays.copyOf(pcm,count))));
@@ -286,7 +390,31 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
         }
         if(stopping)return;
         switch(type){
-            case "session.started" -> connected();
+            case "session.started" -> {
+                if(reconnecting){
+                    if(!checkConnectDeadline())return;
+                    if(!ready)connected();
+                    boolean startClock=false;
+                    synchronized(reconnectAudioLock){
+                        if(closed || !reconnecting)return;
+                        if(savedOpeningInstruction!=null){
+                            if(!sendOpening(savedOpeningInstruction))return;
+                        }
+                        while(!closed && !reconnectAudioBuffer.isEmpty()){
+                            byte[] chunk=reconnectAudioBuffer.removeFirst();
+                            reconnectAudioBytes-=chunk.length;
+                            if(media)sendInputAudioLocked(chunk,chunk.length,false);
+                        }
+                        reconnectAudioBytes=0;
+                        reconnecting=false;
+                        captureReconnectAudio=false;
+                        startClock=awaitingCallAudio && media;
+                    }
+                    if(startClock)silenceClock.run();
+                }else{
+                    connected();
+                }
+            }
             case "session.instructions.appended" -> {
                 String command=e.optString("client_event_id");
                 if(command.startsWith("silence-"))events.silenceReceipt(command,true);
@@ -310,6 +438,10 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
                 JSONObject error=e.getJSONObject("error");
                 String code=error.optString("code"),command=error.optString("client_event_id",e.optString("client_event_id"));
                 String reason=code.matches("[A-Za-z0-9_.-]{1,90}")?code:"session_error";
+                if("responses_validation_failed".equals(code) && audioDelegationActive && !audioDelegationDowngraded
+                        && !events.preview() && !stopping && !ending){
+                    if(reconnectWithoutAudioDelegation())return;
+                }
                 if(ready && command.startsWith("silence-")){events.silenceReceipt(command,false);return;}
                 if(ready && (command.startsWith("guide-") || command.equals("opening"))){
                     String why=(command.equals("opening")?"开场指示":"机主指导")+"未送达 · "+reason;
@@ -325,6 +457,12 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
         return ending && now-lastVoice<900 && now-finishStarted<8000;
     }
     private void dispose(boolean graceful){
+        synchronized(reconnectAudioLock){
+            reconnecting=false;
+            captureReconnectAudio=false;
+            reconnectAudioBuffer.clear();
+            reconnectAudioBytes=0;
+        }
         media=false;main.removeCallbacks(silenceClock);main.removeCallbacks(previewTail);main.removeCallbacks(abort);finishSocket(graceful);
     }
     @Override void fail(String why){
@@ -334,7 +472,7 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
     @Override public void close(){
         if(closed || stopping)return;
         media=false;main.removeCallbacks(silenceClock);
-        if(ready){
+        if(ready && !reconnecting){
             try{if(previewClose || send(obj("type","session.close"))){
                 stopping=true;main.postDelayed(abort,2000);return;
             }}catch(JSONException ignored){}

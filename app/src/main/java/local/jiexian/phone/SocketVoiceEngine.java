@@ -16,13 +16,15 @@ abstract class SocketVoiceEngine extends WebSocketListener implements VoiceEngin
     final Config config;
     final Selection selected;
     CallSettings callSettings;
-    String rules(){return callSettings==null?config.rules():callSettings.rules();}
-    String greeting(){return callSettings==null?config.greeting():callSettings.greeting();}
+    String rules(){return callSettings==null?(config==null?"":config.rules()):callSettings.rules();}
+    String greeting(){return callSettings==null?(config==null?Config.DEFAULT_GREETING:config.greeting()):callSettings.greeting();}
     final String provider,callerContext;
     volatile String liveCallerContext;
     String temporaryBaseUrl=null,temporaryAppId=null,temporaryResourceId=null;
     final Handler main=LineAccess.main;
-    private WebSocket socket;
+    private volatile WebSocket socket;
+    private volatile boolean socketManaged;
+    private String openedKey="";
     volatile boolean closed;
     boolean ending;
     volatile boolean ready;
@@ -138,35 +140,72 @@ abstract class SocketVoiceEngine extends WebSocketListener implements VoiceEngin
         try{
             String key=temporaryKey.isEmpty()?config.key(provider):temporaryKey;
             if(key.isEmpty()){fail("请填写 "+provider+" API Key");return;}
+            openedKey=key;
+            socketManaged=true;
             socket=client.newWebSocket(request(key),this);
         }catch(Exception e){fail("无法建立 "+provider+" 连接，请检查设置");}
     }
+    boolean isCurrentSocket(WebSocket ws){return !socketManaged || (socket!=null && ws==socket);}
+    boolean replaceSocket(int ms){
+        if(closed || openedKey==null || openedKey.isEmpty())return false;
+        WebSocket old=socket;
+        socket=null;
+        if(old!=null){
+            try{if(!old.close(1000,null))old.cancel();}catch(Exception ignored){}
+        }
+        main.removeCallbacks(timeout);
+        deadline=SystemClock.elapsedRealtime()+ms;
+        main.postDelayed(timeout,ms);
+        try{
+            socket=client.newWebSocket(request(openedKey),this);
+            return true;
+        }catch(Exception e){
+            return false;
+        }
+    }
+    boolean checkConnectDeadline(){
+        if(closed)return false;
+        if(deadline>0 && SystemClock.elapsedRealtime()>=deadline){timeout.run();return false;}
+        if(deadline>0){main.removeCallbacks(timeout);deadline=0;}
+        return true;
+    }
     void connected(){
         if(closed || ready)return;
-        if(deadline>0 && SystemClock.elapsedRealtime()>=deadline){timeout.run();return;}
-        ready=true;if(deadline>0)main.removeCallbacks(timeout);events.ready();
+        if(!checkConnectDeadline())return;
+        ready=true;events.ready();
     }
     boolean send(JSONObject event){
-        if(closed || socket==null)return false;
-        if(socket.send(event.toString()))return true;
-        main.post(()->fail("模型连接已断开"));return false;
+        WebSocket ws=socket;
+        if(closed || ws==null)return false;
+        if(ws.send(event.toString()))return true;
+        if(isCurrentSocket(ws))main.post(()->{if(isCurrentSocket(ws))fail("模型连接已断开");});
+        return false;
     }
     void fail(String message){if(closed)return;close();events.failed(message);}
     void finishSocket(boolean graceful){
         closed=true;if(deadline>0)main.removeCallbacks(timeout);
-        if(socket!=null && !(graceful && socket.close(1000,null)))socket.cancel();
+        WebSocket ws=socket;
+        socket=null;
+        if(ws!=null && !(graceful && ws.close(1000,null)))ws.cancel();
     }
     public void close(){finishSocket(false);}
     @Override public void onFailure(WebSocket ws,Throwable error,Response response){
         String why=response==null?"网络连接失败":"HTTP "+response.code();
         if(response!=null)response.close();
-        main.post(()->fail(provider+" · "+why));
+        if(!isCurrentSocket(ws))return;
+        main.post(()->{if(isCurrentSocket(ws))fail(provider+" · "+why);});
     }
     @Override public void onClosing(WebSocket ws,int code,String why){ws.close(code,null);}
-    @Override public void onClosed(WebSocket ws,int code,String why){main.post(()->fail("模型连接已结束（"+code+"）"));}
-    @Override public void onMessage(WebSocket ws,String json){main.post(()->{
-        if(closed)return;
-        try{handle(new JSONObject(json));}catch(Exception failure){fail("无法处理 "+provider+" 通话数据");}
-    });}
+    @Override public void onClosed(WebSocket ws,int code,String why){
+        if(!isCurrentSocket(ws))return;
+        main.post(()->{if(isCurrentSocket(ws))fail("模型连接已结束（"+code+"）");});
+    }
+    @Override public void onMessage(WebSocket ws,String json){
+        if(!isCurrentSocket(ws))return;
+        main.post(()->{
+            if(closed || !isCurrentSocket(ws))return;
+            try{handle(new JSONObject(json));}catch(Exception failure){fail("无法处理 "+provider+" 通话数据");}
+        });
+    }
     @Override public void onMessage(WebSocket ws,okio.ByteString bytes){onMessage(ws,bytes.utf8());}
 }

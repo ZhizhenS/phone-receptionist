@@ -70,7 +70,8 @@ class OpenAiRealtimeEngine extends SocketVoiceEngine {
     OpenAiRealtimeEngine(Config config,Events events,String context,Selection selected){super(config,events,selected,context);}
     @Override Request request(String key){
         String base=resolvedBaseUrl("wss://api.openai.com/v1/realtime");
-        String encoded=java.net.URLEncoder.encode(selected.model(),java.nio.charset.StandardCharsets.UTF_8);
+        String modelId=Config.canonicalOpenAiModel(selected.model());
+        String encoded=java.net.URLEncoder.encode(modelId,java.nio.charset.StandardCharsets.UTF_8);
         String target=base.contains("model=")?base:base+(base.contains("?")?"&":"?")+"model="+encoded;
         return new Request.Builder().url(target).header("Authorization","Bearer "+key).build();
     }
@@ -82,8 +83,9 @@ class OpenAiRealtimeEngine extends SocketVoiceEngine {
             input.put("transcription",obj("model","gpt-4o-mini-transcribe","language","zh"));
             input.put("turn_detection",turnDetection(legacyVad));
         }
+        String safeVoice=Config.compatibleVoice(Config.OPENAI,selected.model(),selected.voice());
         send(obj("type","session.update","session",obj("type","realtime","output_modalities",new JSONArray().put("audio"),
-                "instructions",instructions,"audio",obj("input",input,"output",obj("format",pcm,"voice",selected.voice())),
+                "instructions",instructions,"audio",obj("input",input,"output",obj("format",pcm,"voice",safeVoice)),
                 "tools",events.preview()?new JSONArray():tools(false),"tool_choice",events.preview()?"none":"auto")));
     }
     static JSONObject turnDetection(boolean legacy)throws JSONException{

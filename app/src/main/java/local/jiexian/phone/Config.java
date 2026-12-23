@@ -16,14 +16,20 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 final class Config {
-    static final String DEFAULT_MODEL="gpt-live-1.1", REALTIME_MODEL="gpt-realtime-2.1", MINI_MODEL="gpt-realtime-2.1-mini";
+    static final String DEFAULT_MODEL="gpt-live-1.2", LIVE_11_MODEL="gpt-live-1.1", REALTIME_MODEL="gpt-realtime-2.1", MINI_MODEL="gpt-realtime-2.1-mini";
+    static final String LIVE_DELEGATION_TEXT_MODEL="gpt-6-luna", LIVE_DELEGATION_AUDIO_MODEL="gpt-6.3-astra";
+    static final String DEFAULT_SPEECH_EAGERNESS="medium";
+    static final String[] SPEECH_EAGERNESS_OPTIONS={"low","medium","high"};
     static final String GEMINI_MODEL="gemini-2.5-flash-native-audio-preview-12-2025";
     static final String QWEN_MODEL="qwen3.8-omni-flash-realtime", QWEN_CHAT_MODEL="qwen-turbo-latest";
     static final String DOUBAO_MODEL="1.2.1.1", DOUBAO_RESOURCE_ID="volc.speech.dialog", DOUBAO_APP_KEY="PlgvMymc7f3tQnJ6";
     static final String MIMO_MODEL="mimo-v2.6-flash", MIMO_ASR_MODEL="mimo-v2.5-asr", MIMO_TTS_MODEL="mimo-v2.5-tts";
     static final String[] REALTIME_VOICES={"marin","cedar","ash","ballad","coral","sage","verse","alloy","echo","shimmer"};
-    static final String[] VOICES={"marin","cedar","stone","pearl","willow","vesper","quartz","ripple","beacon","halo",
+    static final String[] LIVE_11_VOICES={"marin","cedar","stone","pearl","willow","vesper","quartz","ripple","beacon","halo",
             "gleam","meridian","tempo","coral","sage","ash","ballad","verse","alloy","echo","shimmer"};
+    static final String[] VOICES={"bailin","tanyang","marin","cedar","stone","pearl","willow","vesper","quartz","ripple","beacon","halo",
+            "gleam","meridian","tempo","senda","lino","yaz","orkun","sandeul","aabha","yomna","nader",
+            "coral","sage","ash","ballad","verse","alloy","echo","shimmer"};
     static final String OPENAI="openai", GEMINI="gemini", DEEPSEEK="deepseek", QWEN="qwen", DOUBAO="doubao", MIMO="mimo";
     static final String DEFAULT_GREETING="喂你好，请问有什么事？";
     static final String[] GEMINI_VOICES={"Aoede","Puck","Charon","Kore","Fenrir","Leda","Zephyr"};
@@ -43,11 +49,22 @@ final class Config {
     }
     private synchronized void migrateModels(){
         if(modelsChecked)return;
+        String customUrl=prefs.getString(field(OPENAI,"baseUrl"),"").trim();
         if(!prefs.getBoolean("migratedGptLive11",false)){
             var edit=prefs.edit();
-            String key=field(OPENAI,"model"),old=prefs.getString(key,null);
-            if(REALTIME_MODEL.equals(old)||MINI_MODEL.equals(old))edit.putString(key,DEFAULT_MODEL);
+            String key=field(OPENAI,"model"),old=canonicalOpenAiModel(prefs.getString(key,null));
+            if(REALTIME_MODEL.equals(old)||MINI_MODEL.equals(old)){
+                edit.putString(key,customUrl.isEmpty()?DEFAULT_MODEL:LIVE_11_MODEL);
+            }
             edit.putBoolean("migratedGptLive11",true).apply();
+        }
+        if(!prefs.getBoolean("migratedGptLive12",false)){
+            var edit=prefs.edit();
+            String key=field(OPENAI,"model"),old=canonicalOpenAiModel(prefs.getString(key,null));
+            if(customUrl.isEmpty() && LIVE_11_MODEL.equals(old)){
+                edit.putString(key,DEFAULT_MODEL);
+            }
+            edit.putBoolean("migratedGptLive12",true).apply();
         }
         String field=field(DEEPSEEK,"model");
         String saved=prefs.getString(field,null);
@@ -98,8 +115,86 @@ final class Config {
         String saved=prefs.getString(field(provider,"model"),fallback);
         return migratedModel(provider,saved);
     }
+    private static final java.util.Set<String> OFFICIAL_OPENAI_MODELS=java.util.Set.of(
+            "gpt-live-1.2","gpt-live-1.1","gpt-live-1","gpt-live-1.0",
+            "gpt-realtime-2.1","gpt-realtime-2.1-mini","gpt-realtime","gpt-realtime-mini",
+            "gpt-4o-realtime-preview","gpt-4o-mini-realtime-preview"
+    );
+    static String canonicalOpenAiModel(String model){
+        if(model==null)return "";
+        String trimmed=model.trim();
+        String lower=trimmed.toLowerCase(java.util.Locale.ROOT);
+        if(OFFICIAL_OPENAI_MODELS.contains(lower))return lower;
+        if(lower.length()>11 && lower.substring(lower.length()-11).matches("-[0-9]{4}-[0-9]{2}-[0-9]{2}")){
+            String base=lower.substring(0,lower.length()-11);
+            if(OFFICIAL_OPENAI_MODELS.contains(base))return lower;
+        }
+        return trimmed;
+    }
+    static boolean isOpenAiLiveModel(String model){
+        return model!=null && model.trim().toLowerCase(java.util.Locale.ROOT).startsWith("gpt-live");
+    }
     static String migratedModel(String provider,String saved){
-        return DEEPSEEK.equals(provider) && "deepseek-chat".equals(saved)?"deepseek-flash":saved;
+        if(DEEPSEEK.equals(provider) && "deepseek-chat".equals(saved))return "deepseek-flash";
+        if(OPENAI.equals(provider) && saved!=null)return canonicalOpenAiModel(saved);
+        return saved;
+    }
+    static boolean supportsLive12Features(String model){
+        if(model==null)return false;
+        String m=model.trim().toLowerCase(java.util.Locale.ROOT);
+        if(!m.startsWith("gpt-live-"))return false;
+        String rest=m.substring("gpt-live-".length());
+        if(rest.isEmpty())return false;
+        int dash=rest.indexOf('-');
+        String ver=dash>=0?rest.substring(0,dash):rest;
+        String[] parts=ver.split("\\.",-1);
+        if(parts.length==0)return false;
+        for(String part:parts){
+            if(part.isEmpty())return false;
+            for(int i=0;i<part.length();i++){
+                char ch=part.charAt(i);
+                if(ch<'0' || ch>'9')return false;
+            }
+        }
+        try{
+            int major=Integer.parseInt(parts[0]);
+            if(major>1)return true;
+            if(major<1 || parts.length<2)return false;
+            return Integer.parseInt(parts[1])>=2;
+        }catch(NumberFormatException e){
+            return false;
+        }
+    }
+    static String[] allowedOpenAiVoices(String model){
+        if(supportsLive12Features(model))return VOICES;
+        if(isOpenAiLiveModel(model))return LIVE_11_VOICES;
+        return REALTIME_VOICES;
+    }
+    static String defaultVoiceFor(String provider,String model){
+        if(OPENAI.equals(provider))return supportsLive12Features(model)?"bailin":"marin";
+        return voices(provider)[0];
+    }
+    static String compatibleVoice(String provider,String model,String requestedVoice){
+        if(!OPENAI.equals(provider)){
+            return requestedVoice==null || requestedVoice.isBlank()?voices(provider)[0]:requestedVoice;
+        }
+        String[] allowed=allowedOpenAiVoices(model);
+        if(requestedVoice!=null){
+            for(String v:allowed)if(v.equals(requestedVoice))return requestedVoice;
+        }
+        return "marin";
+    }
+    static String normalizedSpeechEagerness(String value){
+        if(value==null)return DEFAULT_SPEECH_EAGERNESS;
+        String norm=value.trim().toLowerCase(java.util.Locale.ROOT);
+        for(String opt:SPEECH_EAGERNESS_OPTIONS)if(opt.equals(norm))return opt;
+        return DEFAULT_SPEECH_EAGERNESS;
+    }
+    String speechEagerness(){
+        return normalizedSpeechEagerness(prefs.getString(field(OPENAI,"speechEagerness"),DEFAULT_SPEECH_EAGERNESS));
+    }
+    boolean includeInputAudio(){
+        return prefs.getBoolean(field(OPENAI,"includeInputAudio"),true);
     }
     static String[] voices(String provider){
         return switch(provider){
@@ -110,7 +205,11 @@ final class Config {
             default -> VOICES;
         };
     }
-    String voice(String provider){return prefs.getString(field(provider,"voice"),voices(provider)[0]);}
+    String voice(String provider){
+        String m=model(provider);
+        String saved=prefs.getString(field(provider,"voice"),defaultVoiceFor(provider,m));
+        return compatibleVoice(provider,m,saved);
+    }
     String baseUrl(String provider){return prefs.getString(field(provider,"baseUrl"),"").trim();}
     static boolean isValidUrl(String custom){
         if(custom==null)return false;

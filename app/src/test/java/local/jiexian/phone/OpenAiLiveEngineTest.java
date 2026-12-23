@@ -316,4 +316,317 @@ public class OpenAiLiveEngineTest {
         engine.closeTimedOut();assertTrue(engine.closed);assertEquals(Boolean.FALSE,graceful);
         engine.handle(obj("type","session.closed","reason","close_requested"));assertEquals(Boolean.FALSE,graceful);
     }
+
+    @Test public void gptLive12ConfiguresMandarinVoicesEagernessAndAudioDelegationWhile11StaysClean()throws Exception{
+        assertEquals("gpt-live-1.2",Config.DEFAULT_MODEL);
+        assertTrue(Config.supportsLive12Features("gpt-live-1.2"));
+        assertTrue(Config.supportsLive12Features("  GPT-Live-1.2  "));
+        assertTrue(Config.supportsLive12Features("gpt-live-1.2-2026-12-18"));
+        assertTrue(Config.supportsLive12Features("gpt-live-1.3"));
+        assertTrue(Config.supportsLive12Features("gpt-live-1.10"));
+        assertTrue(Config.supportsLive12Features("gpt-live-2.0"));
+        assertFalse(Config.supportsLive12Features("gpt-live-1"));
+        assertFalse(Config.supportsLive12Features("gpt-live-1.0"));
+        assertFalse(Config.supportsLive12Features("gpt-live-1.1"));
+        assertFalse(Config.supportsLive12Features("gpt-live-1.1-preview"));
+        assertFalse(Config.supportsLive12Features("gpt-realtime-2.1"));
+        assertFalse(Config.supportsLive12Features("gpt-live-."));
+        assertFalse(Config.supportsLive12Features("gpt-live-.."));
+        assertFalse(Config.supportsLive12Features("gpt-live-1."));
+        assertFalse(Config.supportsLive12Features("gpt-live-.2"));
+        assertFalse(Config.supportsLive12Features("gpt-live-+1.+2"));
+        assertFalse(Config.supportsLive12Features("gpt-live-"));
+
+        // Case-insensitive routing & canonicalization for official IDs while preserving custom relay tenant suffixes verbatim
+        assertTrue(VoiceEngine.create(null,null,"",new VoiceEngine.Selection(Config.OPENAI,"GPT-Live-1.2","bailin")) instanceof OpenAiLiveEngine);
+        assertTrue(VoiceEngine.create(null,null,"",new VoiceEngine.Selection(Config.OPENAI,"GPT-Realtime-2.1","bailin")) instanceof OpenAiRealtimeEngine);
+        assertEquals("gpt-live-1.2",Config.canonicalOpenAiModel("GPT-Live-1.2"));
+        assertEquals("gpt-live-1.2-2026-12-18",Config.canonicalOpenAiModel("Gpt-Live-1.2-2026-12-18"));
+        assertEquals("gpt-live-1.1-TenantA",Config.canonicalOpenAiModel("gpt-live-1.1-TenantA"));
+        assertEquals("gpt-live-1.1-Preview",Config.canonicalOpenAiModel("gpt-live-1.1-Preview"));
+        assertEquals("GPT-Live-1.2-TenantA",Config.canonicalOpenAiModel("GPT-Live-1.2-TenantA"));
+        assertEquals("gpt-live-1.1-TenantA",Config.migratedModel(Config.OPENAI,"gpt-live-1.1-TenantA"));
+        assertEquals("gpt-live-1.1-Preview",Config.migratedModel(Config.OPENAI,"gpt-live-1.1-Preview"));
+        assertTrue(Config.supportsLive12Features("GPT-Live-1.2-TenantA"));
+        assertFalse(Config.supportsLive12Features("gpt-live-1.1-TenantA"));
+
+        // 3-tier voice sets & automatic fallback when downgrading model
+        assertEquals(31,Config.allowedOpenAiVoices("gpt-live-1.2").length);
+        assertEquals(21,Config.allowedOpenAiVoices("gpt-live-1.1").length);
+        assertEquals(10,Config.allowedOpenAiVoices("gpt-realtime-2.1").length);
+        assertEquals("bailin",Config.compatibleVoice(Config.OPENAI,"gpt-live-1.2","bailin"));
+        assertEquals("tanyang",Config.compatibleVoice(Config.OPENAI,"gpt-live-1.2","tanyang"));
+        assertEquals("marin",Config.compatibleVoice(Config.OPENAI,"gpt-live-1.1","bailin"));
+        assertEquals("marin",Config.compatibleVoice(Config.OPENAI,"gpt-realtime-2.1","stone"));
+        assertEquals("bailin",Config.defaultVoiceFor(Config.OPENAI,"gpt-live-1.2"));
+        assertEquals("marin",Config.defaultVoiceFor(Config.OPENAI,"gpt-live-1.1"));
+
+        // 1.1 session.start must NOT leak 1.2-only fields, must coerce 1.2-only voices to marin, and must keep custom relay suffix case
+        var live11With12Voice=new OpenAiLiveEngine(null,new VoiceEngine.Events(){
+            public void ready(){} public void failed(String m){}
+        },"陌生",new VoiceEngine.Selection(Config.OPENAI,"gpt-live-1.1-TenantA","bailin"));
+        JSONObject s11=live11With12Voice.start("规则").getJSONObject("session");
+        assertEquals("gpt-live-1.1-TenantA",s11.getString("model"));
+        assertEquals("marin",s11.getJSONObject("audio").getJSONObject("output").getString("voice"));
+        assertFalse(s11.has("speech_eagerness"));
+        assertEquals("gpt-6-luna",s11.getJSONObject("delegation").getJSONObject("responses").getString("model"));
+        assertFalse(s11.getJSONObject("delegation").getJSONObject("responses").has("include_input_audio"));
+
+        // 1.2 session.start with include_input_audio=true selects audio-capable gpt-6.3-astra delegation model
+        var sel12=new VoiceEngine.Selection(Config.OPENAI,"GPT-Live-1.2","bailin");
+        var sentEvents=new ArrayList<JSONObject>();
+        var fails=new ArrayList<String>();
+        int[] readyCount={0};
+        var live12=new OpenAiLiveEngine(null,new VoiceEngine.Events(){
+            public void ready(){readyCount[0]++;} public void failed(String m){fails.add(m);}
+        },"陌生",sel12){
+            @Override boolean send(JSONObject e){sentEvents.add(e);return true;}
+            @Override boolean reopenSession(){
+                try{return send(start("规则"));}catch(JSONException e){return false;}
+            }
+        };
+        live12.callSettings=new VoiceEngine.CallSettings(sel12,"cipher","规则","你好","陌生","","","",
+                "low",true);
+        JSONObject s12=live12.start("规则").getJSONObject("session");
+        assertEquals("gpt-live-1.2",s12.getString("model"));
+        assertEquals("bailin",s12.getJSONObject("audio").getJSONObject("output").getString("voice"));
+        assertEquals("low",s12.getString("speech_eagerness"));
+        JSONObject r12=s12.getJSONObject("delegation").getJSONObject("responses");
+        assertEquals("gpt-6.3-astra",r12.getString("model"));
+        assertTrue(r12.getBoolean("include_input_audio"));
+
+        // Asynchronous responses_validation_failed rebuilds a brand-new session.start (NOT session.update),
+        // drops stale waiting finish_call before rolling back guidance, buffers caller audio during reconnect, and replays in order!
+        var liveTools=new ArrayList<String>();
+        var rejectedGuides=new ArrayList<String>();
+        var live12Full=new OpenAiLiveEngine(null,new VoiceEngine.Events(){
+            public void ready(){readyCount[0]++;}
+            public void failed(String m){fails.add(m);}
+            public void guideRejected(String reason,String text){rejectedGuides.add(text);}
+            public boolean tool(String id,String cat,String note,boolean end,Boolean cb){liveTools.add(id+"/"+end);return true;}
+        },"陌生",sel12){
+            @Override boolean send(JSONObject e){sentEvents.add(e);return true;}
+            @Override boolean reopenSession(){
+                try{return send(start("规则"));}catch(JSONException e){return false;}
+            }
+        };
+        live12Full.callSettings=new VoiceEngine.CallSettings(sel12,"cipher","规则","你好","陌生","","","",
+                "low",true);
+        live12Full.start("规则");
+        live12Full.handle(obj("type","session.started"));
+        assertEquals(1,readyCount[0]);
+        live12Full.speak("只说你好");
+
+        // Enqueue a waiting delegation finish_call while a guide is unacknowledged on old session
+        live12Full.handle(obj("type","session.delegation.created","offset_ms",50,"delegation",obj("id","del-old","target","responses")));
+        assertTrue(live12Full.guide("别挂，问清取件码"));
+        var oldFinish=obj("type","function_call","status","completed","call_id","old-fin","name","finish_call",
+                "arguments",obj("category","配送","note","旧挂断").toString());
+        live12Full.handle(obj("type","response.event","delegation_id","del-old","event",obj("type","response.output_item.done","item",oldFinish)));
+        live12Full.handle(obj("type","response.event","delegation_id","del-old","event",obj("type","response.completed")));
+        assertTrue(liveTools.isEmpty());
+
+        sentEvents.clear();
+        live12Full.handle(obj("type","error","error",obj("code","responses_validation_failed")));
+        assertTrue("Stale waiting finish_call must NOT execute on reconnect rollback",liveTools.isEmpty());
+        assertFalse(live12Full.ending);
+        assertEquals(List.of("别挂，问清取件码"),rejectedGuides);
+        assertTrue(fails.isEmpty());
+        assertFalse(live12Full.closed);
+        assertEquals(1,sentEvents.size());
+        assertEquals("session.start",sentEvents.get(0).getString("type"));
+        JSONObject fallbackResp=sentEvents.get(0).getJSONObject("session").getJSONObject("delegation").getJSONObject("responses");
+        assertEquals("gpt-6-luna",fallbackResp.getString("model"));
+        assertFalse(fallbackResp.has("include_input_audio"));
+
+        // Feed caller audio chunks while reconnecting (before new session.started) -> must be buffered and replayed in FIFO order
+        live12Full.input(new byte[]{1,2},2,true);
+        live12Full.input(new byte[]{3,4},2,true);
+        assertEquals("Audio must stay buffered until rebuilt session starts",1,sentEvents.size());
+
+        // Once the rebuilt session emits session.started, opening speech AND buffered caller audio are replayed in order
+        live12Full.handle(obj("type","session.started"));
+        assertEquals(1,readyCount[0]);
+        assertEquals(4,sentEvents.size());
+        assertEquals("session.instructions.append",sentEvents.get(1).getString("type"));
+        assertEquals("只说你好",sentEvents.get(1).getString("content"));
+        assertEquals("session.input_audio.append",sentEvents.get(2).getString("type"));
+        assertArrayEquals(new byte[]{1,2},Base64.getDecoder().decode(sentEvents.get(2).getString("audio")));
+        assertEquals("session.input_audio.append",sentEvents.get(3).getString("type"));
+        assertArrayEquals(new byte[]{3,4},Base64.getDecoder().decode(sentEvents.get(3).getString("audio")));
+
+        // If responses_validation_failed still occurs on the rebuilt pure-text session, it fails cleanly
+        live12Full.handle(obj("type","error","error",obj("code","responses_validation_failed")));
+        assertEquals(1,fails.size());
+
+        // When include_input_audio=false, keeps lightweight gpt-6-luna without include_input_audio
+        var live12TextOnly=new OpenAiLiveEngine(null,new VoiceEngine.Events(){
+            public void ready(){} public void failed(String m){}
+        },"陌生",sel12);
+        live12TextOnly.callSettings=new VoiceEngine.CallSettings(sel12,"cipher","规则","你好","陌生","","","",
+                " INVALID ",false);
+        JSONObject s12Off=live12TextOnly.start("规则").getJSONObject("session");
+        assertEquals("medium",s12Off.getString("speech_eagerness"));
+        JSONObject r12Off=s12Off.getJSONObject("delegation").getJSONObject("responses");
+        assertEquals("gpt-6-luna",r12Off.getString("model"));
+        assertFalse(r12Off.has("include_input_audio"));
+
+        var preview12=new OpenAiLiveEngine(null,new VoiceEngine.Events(){
+            public void ready(){} public void failed(String m){}
+            public boolean preview(){return true;}
+        },"试听",sel12);
+        JSONObject s12Preview=preview12.start("").getJSONObject("session");
+        assertEquals("bailin",s12Preview.getJSONObject("audio").getJSONObject("output").getString("voice"));
+        assertFalse(s12Preview.has("speech_eagerness"));
+        assertFalse(s12Preview.has("delegation"));
+    }
+
+    @Test public void failedSendOnDetachedSocketDoesNotCloseRebuiltSession()throws Exception{
+        var fails=new ArrayList<String>();
+        var sel=new VoiceEngine.Selection(Config.OPENAI,"gpt-live-1.2","bailin");
+        var engineRef=new OpenAiLiveEngine(null,new VoiceEngine.Events(){
+            public void ready(){} public void failed(String m){fails.add(m);}
+        },"陌生",sel);
+        var sockField=SocketVoiceEngine.class.getDeclaredField("socket");
+        sockField.setAccessible(true);
+        var managedField=SocketVoiceEngine.class.getDeclaredField("socketManaged");
+        managedField.setAccessible(true);
+        managedField.setBoolean(engineRef,true);
+
+        var newWs=(okhttp3.WebSocket)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class[]{okhttp3.WebSocket.class},(p,m,a)->"send".equals(m.getName())?true:null);
+        var oldWs=(okhttp3.WebSocket)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class[]{okhttp3.WebSocket.class},(p,m,a)->{
+                    if("send".equals(m.getName())){
+                        sockField.set(engineRef,newWs);
+                        return false;
+                    }
+                    return null;
+                });
+        sockField.set(engineRef,oldWs);
+        assertFalse(engineRef.send(obj("type","session.input_audio.append","audio","AAAA")));
+        assertFalse("Stale socket send failure must not close replaced active socket",engineRef.closed);
+        assertTrue(fails.isEmpty());
+        assertTrue(engineRef.send(obj("type","session.input_audio.append","audio","AAAA")));
+    }
+
+    @Test public void concurrentAudioInputDuringReconnectNeverPrecedesSessionStartOnNewSocket()throws Exception{
+        var sel=new VoiceEngine.Selection(Config.OPENAI,"gpt-live-1.2","bailin");
+        var sockField=SocketVoiceEngine.class.getDeclaredField("socket");
+        sockField.setAccessible(true);
+        var managedField=SocketVoiceEngine.class.getDeclaredField("socketManaged");
+        managedField.setAccessible(true);
+
+        var ws2Messages=new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var ws2=(okhttp3.WebSocket)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class[]{okhttp3.WebSocket.class},(p,m,a)->{
+                    if("send".equals(m.getName())){
+                        ws2Messages.add(new JSONObject((String)a[0]).getString("type"));
+                        return true;
+                    }
+                    return null;
+                });
+        var ws1=(okhttp3.WebSocket)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class[]{okhttp3.WebSocket.class},(p,m,a)->"send".equals(m.getName())?true:null);
+
+        var engineRef=new OpenAiLiveEngine(null,new VoiceEngine.Events(){
+            public void ready(){} public void failed(String m){fail("unexpected fail: "+m);}
+        },"陌生",sel){
+            @Override void onMain(Runnable action){action.run();}
+            @Override boolean reopenSession(){
+                try{sockField.set(this,ws2);return true;}catch(Exception e){return false;}
+            }
+        };
+        engineRef.callSettings=new VoiceEngine.CallSettings(sel,"cipher","规则","你好","陌生","","","","medium",true);
+        managedField.setBoolean(engineRef,true);
+        sockField.set(engineRef,ws1);
+        engineRef.onOpen(ws1,null);
+        engineRef.handle(obj("type","session.started"));
+        engineRef.speak("只说你好");
+
+        // Hammer input() concurrently on a capture thread while main thread triggers responses_validation_failed -> socket swap -> onOpen -> session.started
+        var running=new java.util.concurrent.atomic.AtomicBoolean(true);
+        Thread feeder=new Thread(()->{
+            byte[] frame=new byte[]{5,0,6,0};
+            while(running.get()){
+                engineRef.input(frame,frame.length,true);
+            }
+        });
+        feeder.start();
+        try{
+            Thread.sleep(15);
+            engineRef.handle(obj("type","error","error",obj("code","responses_validation_failed")));
+            Thread.sleep(15);
+            // Before onOpen runs on ws2, ZERO messages may have been sent to ws2!
+            assertTrue("No input_audio may hit new WebSocket before session.start",ws2Messages.isEmpty());
+            engineRef.onOpen(ws2,null);
+            assertEquals(List.of("session.start"),ws2Messages);
+            engineRef.handle(obj("type","session.started"));
+            Thread.sleep(15);
+        }finally{
+            running.set(false);
+            feeder.join(2000);
+        }
+        assertTrue(ws2Messages.size()>=3);
+        assertEquals("First message on new WebSocket MUST be session.start","session.start",ws2Messages.get(0));
+        assertEquals("Second message on new WebSocket MUST be opening instructions","session.instructions.append",ws2Messages.get(1));
+        assertEquals("session.input_audio.append",ws2Messages.get(2));
+    }
+
+    @Test public void smartMigrationUpgradesOfficialLive11To12WhilePreservingCustomRelayModel(){
+        var store=new java.util.HashMap<String,Object>();
+        store.put("migratedGptLive11",true);
+        store.put("model","gpt-live-1.1");
+        store.put("baseUrl","");
+        android.content.SharedPreferences prefs=inMemoryPrefs(store);
+        android.content.Context ctx=new android.content.ContextWrapper(null){
+            @Override public android.content.Context getApplicationContext(){return this;}
+            @Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return prefs;}
+        };
+        Config official=new Config(ctx);
+        assertEquals("gpt-live-1.2",official.model(Config.OPENAI));
+        assertTrue((Boolean)store.get("migratedGptLive12"));
+
+        // Relay user with non-empty custom baseUrl must keep gpt-live-1.1 untouched
+        var relayStore=new java.util.HashMap<String,Object>();
+        relayStore.put("migratedGptLive11",true);
+        relayStore.put("model","gpt-live-1.1");
+        relayStore.put("baseUrl","wss://relay.example.com/v1/live/sessions");
+        android.content.SharedPreferences relayPrefs=inMemoryPrefs(relayStore);
+        android.content.Context relayCtx=new android.content.ContextWrapper(null){
+            @Override public android.content.Context getApplicationContext(){return this;}
+            @Override public android.content.SharedPreferences getSharedPreferences(String name,int mode){return relayPrefs;}
+        };
+        Config relay=new Config(relayCtx);
+        assertEquals("gpt-live-1.1",relay.model(Config.OPENAI));
+        assertEquals("marin",relay.voice(Config.OPENAI));
+    }
+
+    private static android.content.SharedPreferences inMemoryPrefs(java.util.Map<String,Object> map){
+        return (android.content.SharedPreferences)java.lang.reflect.Proxy.newProxyInstance(
+                OpenAiLiveEngineTest.class.getClassLoader(),
+                new Class[]{android.content.SharedPreferences.class},
+                (proxy,method,args)->{
+                    String name=method.getName();
+                    if("getString".equals(name))return map.containsKey(args[0])?(String)map.get(args[0]):args[1];
+                    if("getBoolean".equals(name))return map.containsKey(args[0])?(Boolean)map.get(args[0]):args[1];
+                    if("getAll".equals(name))return new java.util.HashMap<>(map);
+                    if("contains".equals(name))return map.containsKey(args[0]);
+                    if("edit".equals(name)){
+                        return java.lang.reflect.Proxy.newProxyInstance(
+                                OpenAiLiveEngineTest.class.getClassLoader(),
+                                new Class[]{android.content.SharedPreferences.Editor.class},
+                                (ep,em,ea)->{
+                                    String en=em.getName();
+                                    if("putString".equals(en) || "putBoolean".equals(en) || "putInt".equals(en) || "putLong".equals(en)){
+                                        map.put((String)ea[0],ea[1]);return ep;
+                                    }
+                                    if("remove".equals(en)){map.remove(ea[0]);return ep;}
+                                    if("commit".equals(en))return true;
+                                    return null;
+                                });
+                    }
+                    return null;
+                });
+    }
 }

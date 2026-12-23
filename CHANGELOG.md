@@ -1,5 +1,27 @@
 # 更新日志 / Changelog
 
+## v2.0.2 — 全面适配 OpenAI `gpt-live-1.2` / OpenAI `gpt-live-1.2` Support (2026-12-23)
+
+### 🇨🇳 中文说明
+- **默认升级旗舰 `gpt-live-1.2` 与中转站安全迁移**：
+  - OpenAI 默认模型升级至 **`gpt-live-1.2`**；针对老版本升级实施智能分流迁移——官方直连配置自动无感升级至 `gpt-live-1.2`，填写了自定义中转站 `Base URL` 的配置自动保留原模型不强改，设置页同时提供 `gpt-live-1.2` / `gpt-live-1.1` / `gpt-realtime-2.1` 一键切换预设。
+- **原生普通话音色（`bailin` / `tanyang`）与三档音色兼容保护**：
+  - 新增 `gpt-live-1.2` 专属 10 款多语种音色（置顶原生普通话女声 **`bailin`**、普通话男声 **`tanyang`**）；
+  - 设置页与运行时 `OpenAiLiveEngine` 同步升级为 **三档音色分级过滤**（`1.2` 31 音色 / `1.1` 21 音色 / `Realtime` 10 音色），切换低版本模型时自动回退至兼容音色 `marin`，彻底杜绝跨版本非法音色握手失败。
+- **`gpt-live-1.2` 专属接话积极度与来电原声判别配置**：
+  - 新增 **`speech_eagerness`（接话积极度：`low` 稳重防抢话 / `medium` 均衡自然 / `high` 敏捷快接）** 可视化选择，并仅在 `1.2+` 会话中注入；
+  - 新增 **`delegation.responses.include_input_audio`（原声辅助后台判别）** 开关：开启时自动切换至支持原生音频输入的 `gpt-6.3-astra` 委托模型（若账号权限不足收到异步 `responses_validation_failed` 自动无感重建 `gpt-6-luna` 纯文本委托新会话不断线），关闭时保持轻量 `gpt-6-luna`（全量 **266/266** 单元测试通过）。
+
+### 🇬🇧 English Release Notes
+- **OpenAI `gpt-live-1.2` Default & Relay-Safe Auto-Migration**:
+  - Upgraded the default OpenAI model to **`gpt-live-1.2`**; official direct-connect profiles automatically migrate from `gpt-live-1.1` to `gpt-live-1.2`, while profiles using a custom relay `Base URL` keep their configured model intact.
+- **Native Mandarin Voices (`bailin` / `tanyang`) & 3-Tier Voice Guard**:
+  - Added all 10 new `gpt-live-1.2` voices (highlighting Mandarin female **`bailin`** and male **`tanyang`**) with 3-tier filtering across `gpt-live-1.2` (31 voices), `gpt-live-1.1` (21 voices), and legacy `gpt-realtime` (10 voices), automatically falling back to `marin` on older models.
+- **`speech_eagerness` & `include_input_audio` Controls**:
+  - Added Settings UI and call-snapshot support for `session.speech_eagerness` (`low` / `medium` / `high`) and `session.delegation.responses.include_input_audio` exclusively when running `gpt-live-1.2+` (**266/266** unit tests passing).
+
+---
+
 ## v2.0.1 — 来电防卡横幅与多引擎稳定性加固 / Call Control & Multi-Engine Hardening (2026-12-23)
 
 ### 🇨🇳 中文说明

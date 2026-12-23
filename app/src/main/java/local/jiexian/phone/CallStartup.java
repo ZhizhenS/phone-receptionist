@@ -42,7 +42,9 @@ final class CallStartup {
                 && Objects.equals(settings.greeting(),next.greeting())
                 && Objects.equals(settings.baseUrl(),next.baseUrl())
                 && Objects.equals(settings.appId(),next.appId())
-                && Objects.equals(settings.resourceId(),next.resourceId());
+                && Objects.equals(settings.resourceId(),next.resourceId())
+                && Objects.equals(settings.speechEagerness(),next.speechEagerness())
+                && settings.includeInputAudio()==next.includeInputAudio();
         if(!sameConfig)return false;
         this.settings=next;
         engine.updateCallerContext(next.callerContext());

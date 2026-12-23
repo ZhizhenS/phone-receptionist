@@ -3,9 +3,13 @@ package local.jiexian.phone;
 interface VoiceEngine {
     record Selection(String provider,String model,String voice){}
     record CallSettings(Selection selection,String encryptedKey,String rules,String greeting,String callerContext,
-                        String baseUrl,String appId,String resourceId){
+                        String baseUrl,String appId,String resourceId,String speechEagerness,boolean includeInputAudio){
+        CallSettings(Selection selection,String encryptedKey,String rules,String greeting,String callerContext,
+                     String baseUrl,String appId,String resourceId){
+            this(selection,encryptedKey,rules,greeting,callerContext,baseUrl,appId,resourceId,Config.DEFAULT_SPEECH_EAGERNESS,true);
+        }
         CallSettings(Selection selection,String encryptedKey,String rules,String greeting,String callerContext){
-            this(selection,encryptedKey,rules,greeting,callerContext,"","","");
+            this(selection,encryptedKey,rules,greeting,callerContext,"","","",Config.DEFAULT_SPEECH_EAGERNESS,true);
         }
     }
     interface Events {
@@ -64,7 +68,7 @@ interface VoiceEngine {
             case Config.DOUBAO -> new DoubaoLiveEngine(config,events,callerContext,selected);
             case Config.MIMO -> new MimoVoiceEngine(config,events,callerContext,selected);
             case Config.GEMINI -> new GeminiLiveEngine(config,events,callerContext,selected);
-            default -> Config.OPENAI.equals(selected.provider()) && selected.model().startsWith("gpt-live")
+            default -> Config.OPENAI.equals(selected.provider()) && Config.isOpenAiLiveModel(selected.model())
                     ? new OpenAiLiveEngine(config,events,callerContext,selected)
                     : new OpenAiRealtimeEngine(config,events,callerContext,selected);
         };

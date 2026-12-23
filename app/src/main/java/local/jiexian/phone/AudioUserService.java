@@ -14,6 +14,10 @@ import java.util.concurrent.TimeUnit;
 
 public final class AudioUserService extends ILineAudio.Stub {
     static final int RATE = 24000;
+    private static final long MIN_UPDATE_APK_BYTES = 100_000L, MAX_UPDATE_APK_BYTES = 80L * 1024L * 1024L;
+    private static long installLockSeq;
+    private static long installLockOwner;
+    private static long installLockUntilNs;
     private final Context shell;
     private final AudioManager audio;
     private Session current;
@@ -85,7 +89,7 @@ public final class AudioUserService extends ILineAudio.Stub {
         AudioDeviceInfo telephony = phoneOutput();
         String route = telephony == null ? "未检测到 TYPE_TELEPHONY" : "TYPE_TELEPHONY 就绪";
         int mode = audio.getMode();
-        boolean inCallOrRing = current != null || mode == AudioManager.MODE_RINGTONE
+        boolean inCallOrRing = hasActiveSession() || mode == AudioManager.MODE_RINGTONE
                 || mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION;
         String cap = inCallOrRing ? "响铃或通话中，已跳过硬件流开闭探测" : capability();
         return "机型：" + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
@@ -93,6 +97,281 @@ public final class AudioUserService extends ILineAudio.Stub {
                 + "\n芯片平台：" + soc
                 + "\n上行设备：" + route
                 + "\n通道探测：" + cap;
+    }
+
+    static String parseInstallSessionId(String output) {
+        if (output == null) return null;
+        int open = output.indexOf('['), close = open >= 0 ? output.indexOf(']', open + 1) : -1;
+        if (open < 0 || close <= open + 1 || close - open - 1 > 12) return null;
+        String candidate = output.substring(open + 1, close).trim();
+        if (candidate.isEmpty()) return null;
+        for (int i = 0; i < candidate.length(); i++) {
+            char c = candidate.charAt(i);
+            if (c < '0' || c > '9') return null;
+        }
+        return candidate;
+    }
+
+    private synchronized boolean hasActiveSession() {
+        return current != null;
+    }
+
+    static boolean isBusyAudioMode(int mode) {
+        return mode != AudioManager.MODE_NORMAL;
+    }
+
+    private boolean isCallAudioBusy() {
+        return hasActiveSession() || isBusyAudioMode(audio.getMode());
+    }
+
+    record CmdResult(boolean timedOut, int exitCode, long stdinCopied,
+                     boolean stdinOverflow, boolean stdinFailed, String output) {}
+
+    static CmdResult runBoundedProcess(java.util.List<String> command, InputStream stdinData,
+                                       long maxStdinBytes, long timeoutMs) throws IOException, InterruptedException {
+        long boundedTimeoutMs = Math.max(50L, timeoutMs);
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs);
+        Process proc = new ProcessBuilder(command).redirectErrorStream(true).start();
+        ByteArrayOutputStream kept = new ByteArrayOutputStream();
+        Thread drainer = new Thread(() -> {
+            byte[] buf = new byte[1024];
+            int n;
+            try (InputStream out = proc.getInputStream()) {
+                while ((n = out.read(buf)) != -1) {
+                    synchronized (kept) {
+                        int room = 4096 - kept.size();
+                        if (room > 0) kept.write(buf, 0, Math.min(n, room));
+                    }
+                }
+            } catch (IOException ignored) {}
+        }, "ota-proc-drain");
+        drainer.setDaemon(true);
+        drainer.start();
+
+        final java.util.concurrent.atomic.AtomicLong copiedBytes = new java.util.concurrent.atomic.AtomicLong();
+        final java.util.concurrent.atomic.AtomicBoolean overflowFlag = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.concurrent.atomic.AtomicBoolean writeFailedFlag = new java.util.concurrent.atomic.AtomicBoolean();
+        final Thread feeder;
+        if (stdinData != null) {
+            feeder = new Thread(() -> {
+                byte[] buf = new byte[16384];
+                long copied = 0;
+                int n;
+                try (OutputStream stdin = proc.getOutputStream()) {
+                    while ((n = stdinData.read(buf)) != -1) {
+                        if (copied + n > maxStdinBytes) {
+                            overflowFlag.set(true);
+                            int allowed = (int) Math.max(0L, maxStdinBytes - copied);
+                            if (allowed > 0) {
+                                stdin.write(buf, 0, allowed);
+                                copied += allowed;
+                                copiedBytes.set(copied);
+                            }
+                            break;
+                        }
+                        stdin.write(buf, 0, n);
+                        copied += n;
+                        copiedBytes.set(copied);
+                    }
+                    stdin.flush();
+                } catch (IOException ioe) {
+                    writeFailedFlag.set(true);
+                } finally {
+                    copiedBytes.set(copied);
+                }
+            }, "ota-proc-feed");
+            feeder.setDaemon(true);
+            feeder.start();
+        } else {
+            feeder = null;
+            reapProcessStreamsAsync(null, proc.getOutputStream(), null, null, null);
+        }
+
+        boolean exited = false;
+        try {
+            exited = proc.waitFor(boundedTimeoutMs, TimeUnit.MILLISECONDS);
+            if (!exited) {
+                // Hand process destruction & potentially monitor-locked stream closes to an async daemon reaper
+                // so the timed caller thread never blocks on BufferedOutputStream locks or grandchild pipe holders.
+                reapProcessStreamsAsync(proc, proc.getOutputStream(), proc.getInputStream(), feeder, drainer);
+            } else {
+                long remMs = Math.max(20L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
+                if (feeder != null) {
+                    feeder.join(Math.min(150L, remMs));
+                }
+                long remMs2 = Math.max(20L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
+                drainer.join(Math.min(150L, remMs2));
+                if ((feeder != null && feeder.isAlive()) || drainer.isAlive()) {
+                    reapProcessStreamsAsync(null,
+                            feeder != null && feeder.isAlive() ? proc.getOutputStream() : null,
+                            drainer.isAlive() ? proc.getInputStream() : null,
+                            feeder, drainer);
+                }
+            }
+        } catch (InterruptedException ie) {
+            reapProcessStreamsAsync(proc, proc.getOutputStream(), proc.getInputStream(), feeder, drainer);
+            throw ie;
+        }
+
+        String text;
+        synchronized (kept) {
+            text = kept.toString(java.nio.charset.StandardCharsets.UTF_8).trim();
+        }
+        int code = exited ? proc.exitValue() : -1;
+        return new CmdResult(!exited, code, copiedBytes.get(), overflowFlag.get(), writeFailedFlag.get(), text);
+    }
+
+    private static void reapProcessStreamsAsync(Process proc, OutputStream stdin, InputStream stdout,
+                                                Thread feeder, Thread drainer) {
+        Thread reaper = new Thread(() -> {
+            if (proc != null) {
+                try { proc.destroyForcibly(); } catch (Throwable ignored) {}
+            }
+            if (feeder != null) feeder.interrupt();
+            if (drainer != null) drainer.interrupt();
+            if (stdin != null) {
+                try { stdin.close(); } catch (Throwable ignored) {}
+            }
+            if (stdout != null) {
+                try { stdout.close(); } catch (Throwable ignored) {}
+            }
+        }, "ota-proc-reaper");
+        reaper.setDaemon(true);
+        reaper.start();
+    }
+
+    /**
+     * POSIX shell body executed by detached commit process with $1 = numeric sessionId.
+     * Deliberately contains ZERO single-quote characters to eliminate nested shell quoting hazards,
+     * checks both telephony.registry and Android 14-16 AudioService Requested/Actual mode lines,
+     * and fails closed (install-abandon) if dumpsys output cannot be read.
+     */
+    static String buildCommitInnerScript() {
+        String modeLine = "^[[:space:]]*(-[[:space:]]+)?((Requested mode|Actual mode|mMode)[[:space:]]*=|Mode:)[[:space:]]*MODE_[A-Z0-9_]+";
+        String normalLine = "^[[:space:]]*(-[[:space:]]+)?((Requested mode|Actual mode|mMode)[[:space:]]*=|Mode:)[[:space:]]*MODE_NORMAL([[:space:]]|$)";
+        String dumpErrors = "DUMP TIMEOUT|Permission Denial|Can.t find service|Failure dumping|Failed to read while dumping service|Error in poll while dumping service|Error dumping service";
+        return "SID=\"$1\"; "
+                + "sleep 0.08; "
+                + "TEL=\"$(/system/bin/dumpsys -t 2 telephony.registry 2>&1)\"; TEL_RC=$?; "
+                + "AUD=\"$(/system/bin/dumpsys -t 2 audio 2>&1)\"; AUD_RC=$?; "
+                + "if [ \"$TEL_RC\" -ne 0 ] || [ \"$AUD_RC\" -ne 0 ]; then "
+                + "/system/bin/cmd package install-abandon \"$SID\" >/dev/null 2>&1; exit 21; fi; "
+                + "if printf \"%s\\n%s\\n\" \"$TEL\" \"$AUD\" | grep -Eiq \"" + dumpErrors + "\"; then "
+                + "/system/bin/cmd package install-abandon \"$SID\" >/dev/null 2>&1; exit 21; fi; "
+                + "STATES=\"$(printf \"%s\\n\" \"$TEL\" | grep -Eo \"(^|[^A-Za-z0-9_])mCallState=-?[0-9]+\" | grep -Eo \"mCallState=-?[0-9]+\")\"; "
+                + "MODES=\"$(printf \"%s\\n\" \"$AUD\" | grep -E \"" + modeLine + "\")\"; "
+                + "if [ -z \"$STATES\" ] || [ -z \"$MODES\" ]; then "
+                + "/system/bin/cmd package install-abandon \"$SID\" >/dev/null 2>&1; exit 21; fi; "
+                + "if printf \"%s\\n\" \"$MODES\" | grep -Eq \"MODE_INVALID\"; then "
+                + "/system/bin/cmd package install-abandon \"$SID\" >/dev/null 2>&1; exit 21; fi; "
+                + "if printf \"%s\\n\" \"$STATES\" | grep -Evq \"^mCallState=0$\" "
+                + "|| printf \"%s\\n\" \"$MODES\" | grep -Evq \"" + normalLine + "\"; then "
+                + "/system/bin/cmd package install-abandon \"$SID\" >/dev/null 2>&1; exit 20; fi; "
+                + "if /system/bin/cmd package install-commit \"$SID\" >/dev/null 2>&1; then "
+                + "sleep 1; /system/bin/am start -a android.intent.action.MAIN -n local.jiexian.phone/.MainActivity >/dev/null 2>&1; fi";
+    }
+
+    static java.util.List<String> buildShizukuDetachedCommitCommand(String sessionId) {
+        if (sessionId == null || !sessionId.matches("^[0-9]{1,12}$")) {
+            throw new IllegalArgumentException("Invalid install session id");
+        }
+        String launcher = "if command -v setsid >/dev/null 2>&1; then "
+                + "setsid /system/bin/sh -c \"$1\" sh \"$2\" </dev/null >/dev/null 2>&1 & "
+                + "else "
+                + "( /system/bin/sh -c \"$1\" sh \"$2\" ) </dev/null >/dev/null 2>&1 & "
+                + "fi";
+        return java.util.List.of("/system/bin/sh", "-c", launcher, "sh", buildCommitInnerScript(), sessionId);
+    }
+
+    static java.util.List<String> buildRootDetachedCommitCommand(String sessionId) {
+        if (sessionId == null || !sessionId.matches("^[0-9]{1,12}$")) {
+            throw new IllegalArgumentException("Invalid install session id");
+        }
+        String inner = buildCommitInnerScript();
+        if (inner.indexOf('\'') >= 0) {
+            throw new IllegalStateException("Inner script must not contain single quotes");
+        }
+        String suPayload = "if command -v setsid >/dev/null 2>&1; then "
+                + "setsid /system/bin/sh -c '" + inner + "' sh " + sessionId + " </dev/null >/dev/null 2>&1 & "
+                + "else "
+                + "( /system/bin/sh -c '" + inner + "' sh " + sessionId + " ) </dev/null >/dev/null 2>&1 & "
+                + "fi";
+        return java.util.List.of("su", "-c", suPayload);
+    }
+
+    private static void abandonInstallSession(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return;
+        try {
+            runBoundedProcess(java.util.List.of("/system/bin/cmd", "package", "install-abandon", sessionId),
+                    null, 0L, 4_000L);
+        } catch (Exception ignored) {}
+    }
+
+    @Override public String installSelfUpdate(ParcelFileDescriptor apkFd, long apkSize) {
+        if (apkFd == null) return "安装包文件句柄为空";
+        try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(apkFd)) {
+            if (apkSize < MIN_UPDATE_APK_BYTES || apkSize > MAX_UPDATE_APK_BYTES) return "安装包体积异常";
+            if (isCallAudioBusy()) return "通话或响铃进行中，已暂停覆盖安装";
+            final long myLockToken;
+            synchronized (AudioUserService.class) {
+                long now = System.nanoTime();
+                if (now < installLockUntilNs) return "正在执行安装，请稍候";
+                myLockToken = ++installLockSeq;
+                installLockOwner = myLockToken;
+                installLockUntilNs = now + TimeUnit.SECONDS.toNanos(45);
+            }
+            String sessionId = null;
+            boolean committed = false;
+            try {
+                CmdResult createRes = runBoundedProcess(
+                        java.util.List.of("/system/bin/cmd", "package", "install-create",
+                                "-r", "--user", "0", "-S", Long.toString(apkSize)),
+                        null, 0L, 10_000L);
+                if (createRes.timedOut()) return "创建系统安装会话超时";
+                sessionId = parseInstallSessionId(createRes.output());
+                if (createRes.exitCode() != 0 || sessionId == null) {
+                    return "创建系统安装会话失败";
+                }
+
+                CmdResult writeRes = runBoundedProcess(
+                        java.util.List.of("/system/bin/cmd", "package", "install-write",
+                                "-S", Long.toString(apkSize), sessionId, "base.apk", "-"),
+                        in, apkSize, 30_000L);
+                if (writeRes.timedOut()) {
+                    abandonInstallSession(sessionId);
+                    return "写入系统安装会话超时";
+                }
+                if (writeRes.stdinOverflow() || writeRes.stdinCopied() != apkSize || writeRes.exitCode() != 0) {
+                    abandonInstallSession(sessionId);
+                    return "写入安装包数据失败";
+                }
+                if (isCallAudioBusy()) {
+                    abandonInstallSession(sessionId);
+                    return "来电切入，已自动中止安装保住通话";
+                }
+
+                new ProcessBuilder(buildShizukuDetachedCommitCommand(sessionId)).start();
+                committed = true;
+                return "";
+            } catch (IOException | InterruptedException e) {
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                abandonInstallSession(sessionId);
+                return "调用系统安装服务失败";
+            } finally {
+                synchronized (AudioUserService.class) {
+                    if (installLockOwner == myLockToken) {
+                        if (committed) {
+                            installLockUntilNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+                        } else {
+                            installLockOwner = 0L;
+                            installLockUntilNs = 0L;
+                        }
+                    }
+                }
+            }
+        } catch (IOException e) {
+            return "关闭安装包句柄失败";
+        }
     }
 
     private AudioDeviceInfo phoneOutput() {

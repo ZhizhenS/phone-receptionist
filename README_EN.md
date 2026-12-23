@@ -1,10 +1,10 @@
 [简体中文](./README.md) | **English** | [Changelog / Release Notes](./CHANGELOG.md)
 
-# Phone Receptionist (来电代接) v2.0.2
+# Phone Receptionist (来电代接) v2.0.3
 
 ![Android](https://img.shields.io/badge/Android-14%2B%20(SDK%2034--36)-3DDC84?logo=android&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
-![Release](https://img.shields.io/badge/Release-v2.0.2-brightgreen)
+![Release](https://img.shields.io/badge/Release-v2.0.3-brightgreen)
 
 > **An open-source, on-device AI call screener and anti-spam cockpit built for users in mainland China running Hong Kong, US, Japanese, or Global Android phones.**
 
@@ -35,7 +35,7 @@ Many users in mainland China carry **HK/Global Xiaomi (HyperOS Global), Google P
 
 ---
 
-## Key Features (v2.0.2)
+## Key Features (v2.0.3)
 
 - **5 Global & Domestic Voice Engines + 0ms Ringing Prewarm**:
   - Switch freely among Qwen-Omni-Realtime, Volcengine Doubao, Xiaomi MiMo, OpenAI, and Google Gemini Live; incoming calls immediately prewarm the voice session in parallel so AI takeover responds instantly.
@@ -69,7 +69,7 @@ Many users in mainland China carry **HK/Global Xiaomi (HyperOS Global), Google P
 
 ## Quick Start
 
-1. Install `PhoneReceptionist-v2.0.2.apk` from Releases (requires **Android 14 / SDK 34+**).
+1. Install `PhoneReceptionist-v2.0.3.apk` from Releases (requires **Android 14 / SDK 34+**).
 2. Install and start **[Shizuku](https://shizuku.rikka.app/)** (via Wireless Debugging or Root).
 3. Open **Phone Receptionist**:
    - Tap **⚡ One-Tap Setup** to grant call control, overlay, and battery exemptions;

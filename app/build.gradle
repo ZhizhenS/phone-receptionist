@@ -3,6 +3,17 @@ plugins { id 'com.android.application' }
 def releaseStore = System.getenv('JIEXIAN_STORE_FILE')
 def releasePassword = System.getenv('JIEXIAN_STORE_PASSWORD')
 
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+def publicOssOnly = project.hasProperty('publicOssBuild') && project.property('publicOssBuild').toString().toBoolean()
+def privateUpdateUrlVal = publicOssOnly ? '' : (localProps.getProperty('private.update.url', '') ?: '').trim()
+def privateUpdateTokenVal = publicOssOnly ? '' : (localProps.getProperty('private.update.token', '') ?: '').trim()
+def privateUpdateCaB64Val = publicOssOnly ? '' : (localProps.getProperty('private.update.ca_b64', '') ?: '').trim()
+def escapeJava = { String s -> '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"' }
+
 android {
     namespace 'local.jiexian.phone'
     compileSdk 36
@@ -10,8 +21,11 @@ android {
         applicationId 'local.jiexian.phone'
         minSdk 34
         targetSdk 36
-        versionCode 44
-        versionName '2.0.2'
+        versionCode 45
+        versionName '2.0.3'
+        buildConfigField 'String', 'PRIVATE_UPDATE_URL', escapeJava(privateUpdateUrlVal)
+        buildConfigField 'String', 'PRIVATE_UPDATE_TOKEN', escapeJava(privateUpdateTokenVal)
+        buildConfigField 'String', 'PRIVATE_UPDATE_CA_B64', escapeJava(privateUpdateCaB64Val)
     }
     signingConfigs {
         if (releaseStore && releasePassword) {

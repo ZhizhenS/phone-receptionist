@@ -26,9 +26,12 @@ final class LineAccess {
         boolean current(long ticket,IBinder expected){return generation==ticket && binder==expected;}
     }
     static boolean alive(){
+        return currentBinder()!=null;
+    }
+    static ILineAudio currentBinder(){
         ILineAudio snapshot=line;
-        try{return snapshot!=null && snapshot.asBinder().isBinderAlive() && Shizuku.pingBinder();}
-        catch(RuntimeException e){return false;}
+        try{return snapshot!=null && snapshot.asBinder().isBinderAlive() && Shizuku.pingBinder()?snapshot:null;}
+        catch(RuntimeException e){return null;}
     }
     private static Context app;
     static void watch(Listener listener){listeners.add(listener);}
@@ -118,7 +121,7 @@ final class LineAccess {
         };
         status="正在连接电话音频";refresh();
         args=new Shizuku.UserServiceArgs(new ComponentName(app,AudioUserService.class))
-                .daemon(false).processNameSuffix("line").version(7);
+                .daemon(false).processNameSuffix("line").version(8);
         try{Shizuku.bindUserService(args,connection);}
         catch(RuntimeException e){lost("未能启动电话音频服务");}
     }

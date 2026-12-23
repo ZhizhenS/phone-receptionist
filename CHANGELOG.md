@@ -1,5 +1,28 @@
 # 更新日志 / Changelog
 
+## v2.0.3 — 私有源 HTTPS 安全热更新通道（公私隔离构建） / Authenticated HTTPS Self-Hosted OTA Updater (2026-12-23)
+
+### 🇨🇳 中文说明
+- **公私构建物理隔离与 HTTPS 锁定信任锚（零后台轮询）**：
+  - 支持通过本地未追踪的 `local.properties`（`private.update.url` / `private.update.token` / `private.update.ca_b64`）构建自用私有版本，强制仅允许 `https://` 加密传输并支持独立私有 CA 证书锁定，设置页顶部自动激活 **「私有版本更新」** 面板（纯手动点击触发，零后台网络进程、全局严禁明文 HTTP）；公开开源构建（`-PpublicOssBuild=true` 或未配私有源）默认物理剥离并隐藏该面板，0 字节私有凭据残留。
+- **五重密码学与反重放校验**：
+  - 非递归 `O(1)` 栈深扁平清单解析器（免疫深度嵌套 JSON `StackOverflowError`）+ 同源路径强约束 + 禁用重定向防 `X-Update-Token` 跨源外泄；
+  - 使用本机当前已安装应用的 X.509 签名公钥对 `manifest.json`（`jiexian-ota-v2`，全字段覆盖版本号、文件名、体积、SHA-256、发布时间与更新日志摘要）执行离线数字签名验真；
+  - 持久化记录历史最高已验证 `versionCode` 拦截旧版合法清单重放 + 流式体积上限拦截 + 单一只读句柄 `lseek(0)` 零 TOCTOU 复核 `SHA-256` + `GET_SIGNING_CERTIFICATES` 签名证书集合锁定。
+- **Shizuku 免权限热更、通话硬互锁与后台提交回执兜底**：
+  - 无需声明高危 `REQUEST_INSTALL_PACKAGES` 权限，通过 Shizuku 流式写入系统 `PackageInstaller` 会话（并发排空管道 + 统一超时强杀防阻塞 + 令牌所有权互斥锁），并在独立脱离会话最终 `install-commit` 前二次复核 `telephony.registry` 与音频通话忙态，绝不切断正在进行的来电或通话；
+  - 新增后台提交存活回执看门狗：若系统/澎湃安装策略拦截了后台静默提交，6.5 秒内自动感知未生效并无损导出至系统「下载」目录（带 `MediaStore` URI 存活校验去重）同时恢复重试与一键跳转安装（全量 **271/271** 单元测试通过）。
+
+### 🇬🇧 English Release Notes
+- **Isolated HTTPS Self-Hosted OTA Channel with Pinned Trust Anchor (Zero Background Polling)**:
+  - Optional private build configuration via untracked `local.properties` (`private.update.url` / `private.update.token` / `private.update.ca_b64`) enforces `https://`-only transport with dedicated CA pinning and surfaces a manual-only **Private Channel Update** card in Settings, while public OSS builds (`-PpublicOssBuild=true`) strip all private configuration with global cleartext disabled.
+- **5-Layer Cryptographic Integrity, Anti-Replay & Zero-TOCTOU Guard**:
+  - Features a non-recursive `O(1)`-stack flat JSON parser, same-origin no-redirect requests, full-field `jiexian-ota-v2` detached signature verification against the installed APK's X.509 signing key, persisted highest-version anti-replay tracking, single-FD `lseek(0)` `SHA-256` verification, and `GET_SIGNING_CERTIFICATES` signer-set pinning.
+- **Zero-Permission Shizuku Hot-Install, Pre-Commit Call Guard & Survival Watchdog**:
+  - Streams verified APK descriptors to `system_server` install sessions via bounded non-blocking subprocesses without `REQUEST_INSTALL_PACKAGES`, re-verifies live telephony/audio call state immediately before `install-commit`, and automatically falls back to deduplicated `MediaStore.Downloads` export if background commit is intercepted by OS policy (**271/271** unit tests passing).
+
+---
+
 ## v2.0.2 — 全面适配 OpenAI `gpt-live-1.2` / OpenAI `gpt-live-1.2` Support (2026-12-23)
 
 ### 🇨🇳 中文说明

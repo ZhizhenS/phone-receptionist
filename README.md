@@ -1,10 +1,10 @@
 **简体中文** | [English](./README_EN.md) | [更新日志 / Release Notes](./CHANGELOG.md)
 
-# 来电代接（Phone Receptionist）v2.0.2
+# 来电代接（Phone Receptionist）v2.0.3
 
 ![Android](https://img.shields.io/badge/Android-14%2B%20(SDK%2034--36)-3DDC84?logo=android&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
-![Release](https://img.shields.io/badge/Release-v2.0.2-brightgreen)
+![Release](https://img.shields.io/badge/Release-v2.0.3-brightgreen)
 
 > **专为在中国大陆日常使用港版 / 美版 / 日版 / 国际版 Android 手机的用户打造的开源端侧 AI 来电代接与防骚扰操控舱。**
 
@@ -35,7 +35,7 @@
 
 ---
 
-## 核心特性（v2.0.2）
+## 核心特性（v2.0.3）
 
 - **海内外五大实时语音引擎 + 响铃 0ms 瞬时预连**：
   - 覆盖阿里云百炼、字节豆包、小米 MiMo、OpenAI、Google Gemini 五大实时语音方案；来电响铃第一时间后台并发预连模型，点击接管零冷启动等待。
@@ -69,7 +69,7 @@
 
 ## 快速上手
 
-1. 下载并安装 Release 中的 `PhoneReceptionist-v2.0.2.apk`（最低 Android 14 / SDK 34）。
+1. 下载并安装 Release 中的 `PhoneReceptionist-v2.0.3.apk`（最低 Android 14 / SDK 34）。
 2. 安装并启动 **[Shizuku](https://shizuku.rikka.app/)**（无线调试或 Root 模式均可）。
 3. 打开「来电代接」首页：
    - 点 **「⚡ 一键配齐防杀与悬浮窗」**，自动授予通话接管、悬浮窗及防杀白名单；

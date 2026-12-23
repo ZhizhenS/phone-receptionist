@@ -29,6 +29,11 @@ public final class SettingsActivity extends Screen {
     private VoiceEngine probe;
     private VoicePreview preview;
     private ProviderFields previewFields;
+    private PrivateUpdater updater;
+    private PrivateUpdater.UpdateManifest availableUpdate;
+    private final PrivateUpdater.CommitListener commitListener=this::onCommitFallbackResult;
+    private TextView updateStatus;
+    private Button checkUpdateBtn,applyUpdateBtn,openDownloadsBtn;
 
     /** Display text for a voice chip. Only the label carries the note; the stored value stays the bare id. */
     static String voiceLabel(String provider,String id){
@@ -307,6 +312,41 @@ public final class SettingsActivity extends Screen {
         config=new Config(this);body.setFocusableInTouchMode(true);
         header("模型与接听规则",true);
 
+        if(PrivateUpdater.isConfigured()){
+            LineAccess.init(this);
+            updater=new PrivateUpdater(this);
+            LinearLayout ota=section("私有版本更新");
+            note(ota,"当前版本：v"+BuildConfig.VERSION_NAME+"（Build "+BuildConfig.VERSION_CODE+"）· 阿里云私有直连通道（纯手动检查，零后台轮询）");
+            updateStatus=statusStrip(ota);
+            LinearLayout otaActions=row(ota);((LinearLayout.LayoutParams)otaActions.getLayoutParams()).topMargin=dp(12);
+            checkUpdateBtn=button(null,"检查更新",Tone.TONAL,this::checkPrivateUpdate);
+            otaActions.addView(checkUpdateBtn,weight(1));
+            applyUpdateBtn=button(null,"立即无损更新",Tone.PRIMARY,this::applyPrivateUpdate);
+            applyUpdateBtn.setVisibility(View.GONE);
+            LinearLayout.LayoutParams alp=weight(1);alp.leftMargin=dp(10);
+            otaActions.addView(applyUpdateBtn,alp);
+            openDownloadsBtn=button(ota,"打开系统下载目录",Tone.OUTLINE,this::openSystemDownloads);
+            openDownloadsBtn.setVisibility(View.GONE);
+            PrivateUpdater.UiSnapshot snap=PrivateUpdater.attachCommitListener(commitListener);
+            if(snap.manifest()!=null && snap.manifest().versionCode()>BuildConfig.VERSION_CODE){
+                availableUpdate=snap.manifest();
+                applyUpdateBtn.setText("立即更新 v"+snap.manifest().versionName());
+                paint(applyUpdateBtn,Tone.PRIMARY);
+                applyUpdateBtn.setVisibility(View.VISIBLE);
+                if(snap.awaitingCommit()){
+                    checkUpdateBtn.setEnabled(false);
+                    applyUpdateBtn.setEnabled(false);
+                    if(snap.lastResult()!=null)strip(updateStatus,snap.lastResult().message());
+                }else if(snap.lastResult()!=null){
+                    strip(updateStatus,snap.lastResult().message());
+                    applyUpdateBtn.setEnabled(true);
+                    if(snap.lastResult().mode()==PrivateUpdater.InstallMode.SAVED_TO_DOWNLOADS){
+                        openDownloadsBtn.setVisibility(View.VISIBLE);
+                    }
+                }
+            }
+        }
+
         LinearLayout live=section("实时语音引擎");
         note(live,"国内服务商（百炼、豆包、小米 MiMo）支持大陆网络直连免代理；所有密钥均通过 AndroidKeyStore 仅加密保存在本机。");
         Flow tabFlow=flow(live,8,8);
@@ -484,6 +524,91 @@ public final class SettingsActivity extends Screen {
             public void failed(String why){strip(realtimeStatus,why);probe=null;}
         },"设置页测试");probe.open(12000);
     }
+    private void onCommitFallbackResult(PrivateUpdater.UpdateManifest manifest,PrivateUpdater.InstallResult fallback){
+        if(isDestroyed())return;
+        availableUpdate=manifest;
+        checkUpdateBtn.setEnabled(true);
+        strip(updateStatus,fallback.message());
+        applyUpdateBtn.setText("立即更新 v"+manifest.versionName());
+        paint(applyUpdateBtn,Tone.PRIMARY);
+        applyUpdateBtn.setVisibility(View.VISIBLE);
+        applyUpdateBtn.setEnabled(true);
+        if(fallback.mode()==PrivateUpdater.InstallMode.SAVED_TO_DOWNLOADS){
+            openDownloadsBtn.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void checkPrivateUpdate(){
+        if(updater==null)return;
+        checkUpdateBtn.setEnabled(false);
+        applyUpdateBtn.setVisibility(View.GONE);
+        openDownloadsBtn.setVisibility(View.GONE);
+        strip(updateStatus,"正在连接阿里云 HTTPS 私有源检查更新…");
+        updater.checkUpdate(manifest->{
+            if(isDestroyed())return;
+            checkUpdateBtn.setEnabled(true);
+            if(manifest.versionCode()<=BuildConfig.VERSION_CODE){
+                availableUpdate=null;
+                applyUpdateBtn.setVisibility(View.GONE);
+                openDownloadsBtn.setVisibility(View.GONE);
+                strip(updateStatus,"当前已是最新私有版本（v"+BuildConfig.VERSION_NAME+"）");
+                return;
+            }
+            availableUpdate=manifest;
+            String sizeMb=String.format(java.util.Locale.ROOT,"%.2f MB",manifest.apkSize()/(1024.0*1024.0));
+            StringBuilder msg=new StringBuilder("发现新版本 v").append(manifest.versionName())
+                    .append("（Build ").append(manifest.versionCode()).append(" · ").append(sizeMb).append("）");
+            if(!manifest.publishedAt().isEmpty())msg.append(" · ").append(manifest.publishedAt());
+            if(!manifest.notes().isEmpty())msg.append("\n").append(manifest.notes());
+            strip(updateStatus,msg.toString());
+            applyUpdateBtn.setText("立即更新 v"+manifest.versionName());
+            paint(applyUpdateBtn,Tone.PRIMARY);
+            applyUpdateBtn.setEnabled(true);
+            applyUpdateBtn.setVisibility(View.VISIBLE);
+        },err->{
+            if(isDestroyed())return;
+            checkUpdateBtn.setEnabled(true);
+            strip(updateStatus,err);
+        });
+    }
+
+    private void openSystemDownloads(){
+        try{startActivity(PrivateUpdater.viewDownloadsIntent());}
+        catch(Exception e){message("请打开系统「文件管理 → 下载」安装更新包");}
+    }
+
+    private void applyPrivateUpdate(){
+        if(updater==null || availableUpdate==null)return;
+        final PrivateUpdater.UpdateManifest target=availableUpdate;
+        checkUpdateBtn.setEnabled(false);
+        applyUpdateBtn.setEnabled(false);
+        openDownloadsBtn.setVisibility(View.GONE);
+        updater.downloadAndInstall(target,progress->{
+            if(!isDestroyed())strip(updateStatus,progress);
+        },result->{
+            if(isDestroyed())return;
+            strip(updateStatus,result.message());
+            if(result.mode()==PrivateUpdater.InstallMode.SHIZUKU_COMMITTED
+                    || result.mode()==PrivateUpdater.InstallMode.ROOT_COMMITTED){
+                // Keep both buttons disabled while process-level 6.5s commit watchdog holds GLOBAL_BUSY.
+                checkUpdateBtn.setEnabled(false);
+                applyUpdateBtn.setEnabled(false);
+            }else if(result.mode()==PrivateUpdater.InstallMode.SAVED_TO_DOWNLOADS){
+                checkUpdateBtn.setEnabled(true);
+                applyUpdateBtn.setEnabled(true);
+                openDownloadsBtn.setVisibility(View.VISIBLE);
+            }else{
+                checkUpdateBtn.setEnabled(true);
+                applyUpdateBtn.setEnabled(true);
+            }
+        });
+    }
+
     @Override protected void onStop(){stopPreview();stopProbe();super.onStop();}
-    @Override protected void onDestroy(){stopPreview();stopProbe();super.onDestroy();}
+    @Override protected void onDestroy(){
+        stopPreview();stopProbe();
+        PrivateUpdater.detachCommitListener(commitListener);
+        if(updater!=null){updater.cancel();updater=null;}
+        super.onDestroy();
+    }
 }

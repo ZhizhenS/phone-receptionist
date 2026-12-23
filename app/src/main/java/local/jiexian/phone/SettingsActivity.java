@@ -403,9 +403,9 @@ public final class SettingsActivity extends Screen {
         preview=new VoicePreview(config,text,selection,status->{stopPreview();strip(realtimeStatus,status);});
         preview.start(
                 fields.secret.getText().toString().trim(),
-                fields.baseUrl==null?"":fields.baseUrl.getText().toString().trim(),
-                fields.appId==null?"":fields.appId.getText().toString().trim(),
-                fields.resourceId==null?"":fields.resourceId.getText().toString().trim()
+                fields.baseUrl==null?null:fields.baseUrl.getText().toString().trim(),
+                fields.appId==null?null:fields.appId.getText().toString().trim(),
+                fields.resourceId==null?null:fields.resourceId.getText().toString().trim()
         );
     }
 

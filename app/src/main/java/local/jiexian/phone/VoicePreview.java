@@ -34,7 +34,7 @@ final class VoicePreview implements VoiceEngine.Events {
         return hello+" 他现在不方便接电话，有什么事您可以跟我说，我帮您转达。";
     }
     void start(String temporaryKey){
-        start(temporaryKey,"","","");
+        start(temporaryKey,null,null,null);
     }
     void start(String temporaryKey,String temporaryBaseUrl,String temporaryAppId,String temporaryResourceId){
         new Thread(this::playback,"voice-preview").start();

@@ -163,7 +163,7 @@ final class ContactsHelper {
         Match row(String stored,String normalized){
             if(!localEight && full.isEmpty())return Match.CONTACT;
             String raw=compact(stored);
-            String storedFull=fullNumber(candidates(raw)),normalFull=fullNumber(candidates(normalized));
+            String storedFull=fullNumber(candidates(raw,region)),normalFull=fullNumber(candidates(normalized,region));
             if(!storedFull.isEmpty() && !normalFull.isEmpty() && !storedFull.equals(normalFull)){
                 return localEight && (storedFull.endsWith(number) || normalFull.endsWith(number))?Match.UNAVAILABLE:Match.STRANGER;
             }
@@ -172,10 +172,15 @@ final class ContactsHelper {
                 if(!subscriber.isEmpty() && raw.equals(subscriber) &&
                         (qualified.isEmpty() || qualified.equals("+86"+subscriber)))return Match.UNAVAILABLE;
                 if(!qualified.isEmpty())return full.equals(qualified)?Match.CONTACT:Match.STRANGER;
-                return raw.matches(HK) && full.equals("+852"+raw)?Match.CONTACT:Match.STRANGER;
+                if(raw.matches(HK) && full.equals("+852"+raw))return Match.CONTACT;
+                if(raw.matches("[268][0-9]{7}") && full.equals("+853"+raw))return Match.CONTACT;
+                if(raw.matches("0?9[0-9]{8}") && full.equals("+886"+(raw.startsWith("0")?raw.substring(1):raw)))return Match.CONTACT;
+                return Match.STRANGER;
             }
             if(qualified.isEmpty() && raw.equals(number))return Match.CONTACT;
             if(region.equals("hk") && qualified.equals("+852"+number))return Match.CONTACT;
+            if(region.equals("mo") && qualified.equals("+853"+number))return Match.CONTACT;
+            if(region.equals("sg") && qualified.equals("+65"+number))return Match.CONTACT;
             if(region.equals("cn") && qualified.matches("\\+86"+AREA_CODE+number))return Match.CONTACT;
             if(qualified.endsWith(number) || (raw.length()>8 && raw.endsWith(number)))return Match.UNAVAILABLE;
             return Match.STRANGER;
@@ -184,7 +189,8 @@ final class ContactsHelper {
     static Match lookup(Context c,Identity identity){
         if(!identity.phoneNumber() || !allowed(c))return Match.UNAVAILABLE;
         try{
-            String region=compact(identity.number()).matches("[0-9]{8}")?
+            String compactNum=compact(identity.number());
+            String region=(compactNum.matches("[0-9]{8}") || compactNum.matches("09[0-9]{8}"))?
                     lineRegion(c.getSystemService(TelephonyManager.class),identity.account()):"";
             NumberQuery query=new NumberQuery(identity.number(),region);
             Match result=Match.STRANGER;

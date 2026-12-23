@@ -3,8 +3,16 @@ package local.jiexian.phone;
 import android.content.Context;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import java.io.*;
 import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 final class CallLine implements AutoCloseable {
     interface Input {void audio(byte[] frame,int n);void lost(String reason);}
@@ -14,13 +22,26 @@ final class CallLine implements AutoCloseable {
     private final boolean echo;
     private volatile boolean open;
     private ParcelFileDescriptor.AutoCloseInputStream stream;
+    private static final long MAX_QUEUED_PCM_BYTES=24000L*2*30; // 30s hard cap
+    private ExecutorService playbackWorker;
+    private final AtomicInteger generation=new AtomicInteger();
+    private final AtomicLong queuedPcmBytes=new AtomicLong();
+    private volatile boolean verifiedZeroSinceWrite=true;
+    private volatile boolean verifyProbeInFlight=false;
+    private long deliveredSamples;
+    private long remoteAnchorMs;
+    LongSupplier clock=SystemClock::elapsedRealtime;
+
     CallLine(ILineAudio helper,String id,Input input,boolean echo){this.helper=helper;this.id=id;this.input=input;this.echo=echo;}
     void start(Context context,boolean record)throws IOException,RemoteException {
         File target=Records.audio(context,id);
         try(ParcelFileDescriptor fd=record?ParcelFileDescriptor.open(target,ParcelFileDescriptor.MODE_CREATE|
                 ParcelFileDescriptor.MODE_TRUNCATE|ParcelFileDescriptor.MODE_READ_WRITE):null) {
             ParcelFileDescriptor capture=helper.start(id,fd);
-            stream=new ParcelFileDescriptor.AutoCloseInputStream(capture);open=true;
+            stream=new ParcelFileDescriptor.AutoCloseInputStream(capture);
+            playbackWorker=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
+                    new LinkedBlockingQueue<>(512),r->new Thread(r,"call-play-ipc"));
+            open=true;
         }catch(IOException | RemoteException | RuntimeException e){if(record)target.delete();throw e;}
         new Thread(this::read,"caller-pcm").start();
     }
@@ -55,16 +76,135 @@ final class CallLine implements AutoCloseable {
             if(open)input.lost("电话音频通道已关闭");
         }catch(IOException | RemoteException | RuntimeException e){if(open)input.lost("电话音频中断 · "+e.getClass().getSimpleName());}
     }
-    void play(byte[] pcm)throws RemoteException {
+    private void sendPcm(byte[] pcm)throws RemoteException {
         if(!open)return;
         if(pcm.length<=32000){helper.play(id,pcm);return;}
         for(int from=0;from<pcm.length && open;from+=32000)
             helper.play(id,Arrays.copyOfRange(pcm,from,Math.min(from+32000,pcm.length)));
     }
-    int pending()throws RemoteException{return open?helper.pendingMs(id):0;}
-    int interrupt()throws RemoteException {if(!open)return 0;int n=pending();helper.clear(id);return n;}
+    private synchronized void recordDelivered(int bytes,int remotePendingMs){
+        long now=clock.getAsLong();
+        if(remotePendingMs>=0){
+            remoteAnchorMs=now+remotePendingMs;
+            deliveredSamples=0;
+            verifiedZeroSinceWrite=(remotePendingMs==0 && queuedPcmBytes.get()==0);
+        }else{
+            if(remoteAnchorMs<=now){remoteAnchorMs=now;deliveredSamples=0;}
+            deliveredSamples+=bytes/2L;
+            verifiedZeroSinceWrite=false;
+        }
+    }
+    synchronized int localPendingMs(){
+        long now=clock.getAsLong();
+        long queuedMs=(queuedPcmBytes.get()*1000L)/48000L;
+        long remoteBase=Math.max(0L,remoteAnchorMs-now);
+        long sampleExtra=(deliveredSamples*1000L)/24000L;
+        long total=queuedMs+remoteBase+sampleExtra;
+        return total>0?(int)Math.min(Integer.MAX_VALUE,total):0;
+    }
+    private synchronized int resetDurationMs(){
+        int rem=localPendingMs();
+        queuedPcmBytes.set(0);
+        remoteAnchorMs=0;
+        deliveredSamples=0;
+        verifiedZeroSinceWrite=true;
+        verifyProbeInFlight=false;
+        return rem;
+    }
+    void play(byte[] pcm)throws RemoteException {
+        if(!open || pcm.length==0)return;
+        ExecutorService worker=playbackWorker;
+        if(worker==null){
+            sendPcm(pcm);
+            return;
+        }
+        if(queuedPcmBytes.get()+pcm.length>MAX_QUEUED_PCM_BYTES){
+            if(open && input!=null)input.lost("电话音频缓冲溢出");
+            return;
+        }
+        final int gen=generation.get();
+        final byte[] copy=pcm.clone();
+        verifiedZeroSinceWrite=false;
+        queuedPcmBytes.addAndGet(copy.length);
+        try{
+            worker.execute(()->{
+                try{
+                    if(!open || gen!=generation.get())return;
+                    sendPcm(copy);
+                    int remoteMs=-1;
+                    try{remoteMs=helper.pendingMs(id);}catch(Exception ignored){}
+                    if(open && gen==generation.get())recordDelivered(copy.length,remoteMs);
+                }catch(RemoteException | RuntimeException e){
+                    if(open && input!=null)input.lost("电话音频中断");
+                }finally{
+                    if(gen==generation.get())queuedPcmBytes.addAndGet(-copy.length);
+                }
+            });
+        }catch(RuntimeException rejected){
+            queuedPcmBytes.addAndGet(-copy.length);
+            if(open && input!=null)input.lost("电话音频中断");
+        }
+    }
+    int pending()throws RemoteException{
+        if(!open)return 0;
+        ExecutorService worker=playbackWorker;
+        if(worker==null)return helper.pendingMs(id);
+        int est=localPendingMs();
+        if(est>0 || verifiedZeroSinceWrite)return est;
+        scheduleRemoteZeroVerify(worker,generation.get());
+        return 80; // Hold drain until worker confirms remote AudioTrack queue is truly drained to 0ms.
+    }
+    private void scheduleRemoteZeroVerify(ExecutorService worker,int gen){
+        if(verifyProbeInFlight)return;
+        verifyProbeInFlight=true;
+        try{
+            worker.execute(()->{
+                try{
+                    if(!open || gen!=generation.get())return;
+                    if(queuedPcmBytes.get()>0)return;
+                    int rem=0;
+                    try{rem=Math.max(0,helper.pendingMs(id));}
+                    catch(RemoteException | RuntimeException e){
+                        verifiedZeroSinceWrite=true;
+                        if(open && input!=null)input.lost("电话音频中断");
+                        return;
+                    }
+                    if(open && gen==generation.get())recordDelivered(0,rem);
+                }finally{
+                    verifyProbeInFlight=false;
+                }
+            });
+        }catch(RuntimeException rejected){
+            verifyProbeInFlight=false;
+            verifiedZeroSinceWrite=true;
+        }
+    }
+    int interrupt()throws RemoteException {
+        if(!open)return 0;
+        generation.incrementAndGet();
+        ExecutorService worker=playbackWorker;
+        if(worker==null){
+            int n=pending();helper.clear(id);return n;
+        }
+        int n=resetDurationMs();
+        try{
+            worker.execute(()->{
+                if(!open)return;
+                try{helper.clear(id);}
+                catch(RemoteException | RuntimeException e){
+                    if(open && input!=null)input.lost("电话音频中断");
+                }
+            });
+        }catch(RuntimeException ignored){}
+        return n;
+    }
     @Override public void close(){
         if(!open)return;open=false;
+        generation.incrementAndGet();
+        resetDurationMs();
+        ExecutorService worker=playbackWorker;
+        playbackWorker=null;
+        if(worker!=null)worker.shutdownNow();
         if(stream!=null)try{stream.close();}catch(IOException ignored){}
         try{helper.stop(id);}catch(RemoteException | RuntimeException ignored){}
     }

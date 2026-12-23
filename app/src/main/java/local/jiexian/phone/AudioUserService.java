@@ -84,7 +84,10 @@ public final class AudioUserService extends ILineAudio.Stub {
                 ? android.os.Build.SOC_MODEL : android.os.Build.HARDWARE;
         AudioDeviceInfo telephony = phoneOutput();
         String route = telephony == null ? "未检测到 TYPE_TELEPHONY" : "TYPE_TELEPHONY 就绪";
-        String cap = capability();
+        int mode = audio.getMode();
+        boolean inCallOrRing = current != null || mode == AudioManager.MODE_RINGTONE
+                || mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION;
+        String cap = inCallOrRing ? "响铃或通话中，已跳过硬件流开闭探测" : capability();
         return "机型：" + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
                 + "\n系统：Android " + android.os.Build.VERSION.RELEASE + " (SDK " + android.os.Build.VERSION.SDK_INT + ")"
                 + "\n芯片平台：" + soc
@@ -100,6 +103,13 @@ public final class AudioUserService extends ILineAudio.Stub {
     @Override public synchronized String capability() {
         long identity = Binder.clearCallingIdentity();
         try {
+            int mode = audio.getMode();
+            boolean busyAudio = current != null || mode == AudioManager.MODE_RINGTONE
+                    || mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION;
+            if(busyAudio){
+                if(current==null && phoneOutput()==null)return "未能初始化电话音频 · 系统未提供电话上行通道";
+                return "已找到电话音频通道";
+            }
             if(current==null){
                 Pair pair=streams();
                 try{
@@ -178,11 +188,17 @@ public final class AudioUserService extends ILineAudio.Stub {
     }
     // Reserved AIDL slot 7. A global endCall cannot identify the intended call.
     @Override public boolean endCall(){return false;}
-    @Override public synchronized void stop(String id) {
-        if(current!=null && current.id.equals(id)){current.close();current=null;}
+    @Override public void stop(String id) {
+        Session old=null;
+        synchronized(this){
+            if(current!=null && current.id.equals(id)){old=current;current=null;}
+        }
+        if(old!=null)old.close();
     }
-    @Override public synchronized void destroy() {
-        if(current!=null)current.close();
+    @Override public void destroy() {
+        Session old;
+        synchronized(this){old=current;current=null;}
+        if(old!=null)old.close();
         System.exit(0);
     }
 

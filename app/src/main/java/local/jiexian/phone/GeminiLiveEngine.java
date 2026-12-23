@@ -138,6 +138,7 @@ class GeminiLiveEngine extends SocketVoiceEngine {
     @Override void handle(JSONObject event)throws Exception{
         if(event.has("setupComplete"))connected();
         if(event.has("error")){fail("Gemini Live 拒绝了会话请求");return;}
+        if(event.has("goAway")){fail("Gemini Live 会话即将结束");return;}
         JSONObject cancellation=event.optJSONObject("toolCallCancellation");
         if(cancellation!=null){
             JSONArray ids=cancellation.getJSONArray("ids");
@@ -146,7 +147,9 @@ class GeminiLiveEngine extends SocketVoiceEngine {
         JSONObject content=event.optJSONObject("serverContent");
         boolean end=false;
         if(content!=null){
-            if(content.has("modelTurn") || content.has("inputTranscription") || content.has("outputTranscription"))turnOpen=true;
+            if(content.has("modelTurn") || content.has("outputTranscription"))turnOpen=true;
+            JSONObject inTrans=content.optJSONObject("inputTranscription");
+            if(inTrans!=null && !inTrans.optBoolean("finished"))localVoiceUntil=Math.max(localVoiceUntil,now()+2500);
             boolean interrupted=content.optBoolean("interrupted");
             if(interrupted)events.interrupt();
             JSONObject turn=content.optJSONObject("modelTurn");

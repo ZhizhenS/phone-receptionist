@@ -67,6 +67,7 @@ class QuickChips {
     static final String OPENAI_MODEL="gpt-6-luna", GEMINI_MODEL="gemini-2.5-flash";
     private static final MediaType JSON=MediaType.get("application/json");
     private static final OkHttpClient client=new OkHttpClient.Builder()
+            .followRedirects(false).followSslRedirects(false)
             .connectTimeout(2500,TimeUnit.MILLISECONDS).readTimeout(3500,TimeUnit.MILLISECONDS)
             .writeTimeout(2500,TimeUnit.MILLISECONDS).build();
     private static final ExecutorService worker=Executors.newSingleThreadExecutor();
@@ -186,6 +187,7 @@ class QuickChips {
     }
 
     private final Config config;
+    private final VoiceEngine.CallSettings pinnedCall;
     private final Runnable changed;
     private final java.util.function.BiConsumer<String,String> hangup;
     private final Handler main=LineAccess.main;
@@ -231,7 +233,11 @@ class QuickChips {
     private final Runnable due=()->tick(true), settle=()->tick(true);
 
     QuickChips(Config config,Runnable changed,java.util.function.BiConsumer<String,String> hangup){
-        this.config=config;this.changed=changed;this.hangup=hangup;
+        this(config,null,changed,hangup);
+    }
+
+    QuickChips(Config config,VoiceEngine.CallSettings pinnedCall,Runnable changed,java.util.function.BiConsumer<String,String> hangup){
+        this.config=config;this.pinnedCall=pinnedCall;this.changed=changed;this.hangup=hangup;
     }
 
     List<Chip> chips(){return current;}
@@ -284,15 +290,23 @@ class QuickChips {
         current=next;cloud=fromCloud;
         changed.run();
     }
-    private String provider(){
+    static String resolveChipsProvider(Config config){
+        if(config==null)return null;
         String active=config.engine();
-        if((Config.OPENAI.equals(active) || Config.GEMINI.equals(active) || Config.QWEN.equals(active) || Config.MIMO.equals(active))
-                && config.hasKey(active))return active;
-        for(String candidate:new String[]{Config.OPENAI,Config.QWEN,Config.MIMO,Config.DEEPSEEK,Config.GEMINI}){
-            if(config.hasKey(candidate))return candidate;
+        if(Config.GEMINI.equals(active)){
+            if(!config.baseUrl(Config.GEMINI).isEmpty())return null; // Custom Gemini WS relay: never leak to official host.
+            return config.hasKey(Config.GEMINI)?Config.GEMINI:null;
         }
+        if((Config.OPENAI.equals(active) || Config.QWEN.equals(active) || Config.MIMO.equals(active))
+                && config.hasKey(active)){
+            return chatEndpoint(config,active)!=null?active:null;
+        }
+        // Never leak captions to an unselected provider's leftover key; only use DeepSeek if post-call summary is explicitly enabled.
+        if(Config.DOUBAO.equals(active) && config.prefs.getBoolean("summary",false) && config.hasKey(Config.DEEPSEEK))
+            return chatEndpoint(config,Config.DEEPSEEK)!=null?Config.DEEPSEEK:null;
         return null;
     }
+    private String provider(){return resolveChipsProvider(config);}
     private void request(){
         requestedLen=count;
         lastRequest=SystemClock.uptimeMillis();
@@ -302,17 +316,43 @@ class QuickChips {
         launch(inFlight,context);
     }
     void launch(Ticket ticket,String context){
-        String provider=provider();
+        var stored=config.prefs.getAll();
+        String provider=resolveSnapshotProvider(config,pinnedCall,stored);
         if(provider==null){inFlight=null;return;}
         String field=Config.field(provider,"key");
-        var stored=config.prefs.getAll();
-        String ciphertext=(String)stored.get(field);
+        boolean pinnedProvider=pinnedCall!=null && provider.equals(pinnedCall.selection().provider());
+        String ciphertext=pinnedProvider?pinnedCall.encryptedKey():(String)stored.get(field);
+        String rawBaseUrl=pinnedProvider?(pinnedCall.baseUrl()==null?"":pinnedCall.baseUrl())
+                :(stored.get(Config.field(provider,"baseUrl")) instanceof String u?u:"");
+        String endpoint=Config.GEMINI.equals(provider)?null:deriveChatEndpoint(provider,rawBaseUrl);
+        if(!Config.GEMINI.equals(provider) && endpoint==null){inFlight=null;return;}
+        if(ciphertext==null || ciphertext.isEmpty() || !ciphertext.equals(stored.get(field))){inFlight=null;return;}
         worker.execute(()->{
-            Suggestions result=fetch(ticket.sequence(),provider,context,stored,ciphertext);
+            Suggestions result=fetch(ticket.sequence(),provider,endpoint,context,stored,ciphertext);
             main.post(()->complete(ticket,result!=null && ciphertext.equals(config.prefs.getString(field,""))?result:null));
         });
     }
-    private Suggestions fetch(int ticket,String provider,String context,java.util.Map<String,?> stored,String ciphertext){
+    private static String resolveSnapshotProvider(Config config,VoiceEngine.CallSettings pinned,java.util.Map<String,?> stored){
+        if(config==null)return null;
+        String active=pinned!=null?pinned.selection().provider():config.engine();
+        String activeBase=pinned!=null?(pinned.baseUrl()==null?"":pinned.baseUrl())
+                :(stored.get(Config.field(active,"baseUrl")) instanceof String u?u:"");
+        boolean activeHasKey=stored.get(Config.field(active,"key")) instanceof String k && !k.isEmpty();
+        if(Config.GEMINI.equals(active)){
+            return activeBase.trim().isEmpty() && activeHasKey?Config.GEMINI:null;
+        }
+        if((Config.OPENAI.equals(active) || Config.QWEN.equals(active) || Config.MIMO.equals(active)) && activeHasKey){
+            return deriveChatEndpoint(active,activeBase)!=null?active:null;
+        }
+        boolean summaryOn=Boolean.TRUE.equals(stored.get("summary"));
+        boolean dsHasKey=stored.get(Config.field(Config.DEEPSEEK,"key")) instanceof String dk && !dk.isEmpty();
+        String dsBase=stored.get(Config.field(Config.DEEPSEEK,"baseUrl")) instanceof String du?du:"";
+        if(Config.DOUBAO.equals(active) && summaryOn && dsHasKey){
+            return deriveChatEndpoint(Config.DEEPSEEK,dsBase)!=null?Config.DEEPSEEK:null;
+        }
+        return null;
+    }
+    private Suggestions fetch(int ticket,String provider,String endpoint,String context,java.util.Map<String,?> stored,String ciphertext){
         if(closed || ticket!=seq.get())return null;
         if(ciphertext==null || ciphertext.isEmpty())return null;
         String deniedField=Config.field(provider,"chipsDeniedFingerprint");
@@ -322,8 +362,9 @@ class QuickChips {
                     ()->config.decryptKey(provider,(String)stored.get(Config.field(provider,"iv")),ciphertext));
             if(key==null)return null;
             boolean gemini=Config.GEMINI.equals(provider);
+            if(!gemini && endpoint==null)return null;
             result=parse(gemini?geminiContent(gemini(ticket,key,context)):
-                    openAiContent(execute(ticket,chatRequest(config,provider,key,chatPayload(config,provider,context)))));
+                    openAiContent(execute(ticket,chatRequest(endpoint,key,chatPayload(config,provider,context)))));
         }catch(HttpError e){
             String denied=keys.deniedFingerprint(e);
             if(denied!=null)config.prefs.edit().putString(deniedField,denied).apply();
@@ -420,16 +461,47 @@ class QuickChips {
         return payload;
     }
     static String chatEndpoint(Config config,String provider){
-        if(Config.QWEN.equals(provider))return "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
-        if(Config.DEEPSEEK.equals(provider))return "https://api.deepseek.com/chat/completions";
-        if(Config.MIMO.equals(provider)){
-            String base=config==null?MimoVoiceEngine.DEFAULT_BASE:Config.normalizedUrl(config.baseUrl(Config.MIMO),MimoVoiceEngine.DEFAULT_BASE);
-            return base+"/chat/completions";
-        }
-        return "https://api.openai.com/v1/chat/completions";
+        String rawCustom=config==null?"":config.baseUrl(provider);
+        return deriveChatEndpoint(provider,rawCustom);
     }
-    private static Request chatRequest(Config config,String provider,String key,JSONObject payload){
-        return new Request.Builder().url(chatEndpoint(config,provider))
+    static String deriveChatEndpoint(String provider,String rawCustom){
+        String defaultUrl=switch(provider){
+            case Config.QWEN -> "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+            case Config.DEEPSEEK -> "https://api.deepseek.com/chat/completions";
+            case Config.MIMO -> MimoVoiceEngine.DEFAULT_BASE+"/chat/completions";
+            default -> "https://api.openai.com/v1/chat/completions";
+        };
+        if(rawCustom==null || rawCustom.trim().isEmpty())return defaultUrl;
+        // A custom endpoint was configured: NEVER fall back to official host if invalid or unmappable.
+        if(!Config.isValidUrl(rawCustom))return null;
+        String norm=Config.normalizedUrl(rawCustom,"");
+        if(norm.isEmpty())return null;
+        String httpUrl=norm.toLowerCase(java.util.Locale.ROOT).startsWith("wss://")?"https://"+norm.substring(6):norm;
+        okhttp3.HttpUrl parsed=okhttp3.HttpUrl.parse(httpUrl);
+        if(parsed==null)return null;
+        String path=parsed.encodedPath();
+        while(path.length()>1 && path.endsWith("/"))path=path.substring(0,path.length()-1);
+        String targetPath;
+        if(path.endsWith("/chat/completions")){
+            targetPath=path;
+        }else if(path.endsWith("/v1/live/sessions")){
+            targetPath=path.substring(0,path.length()-"/v1/live/sessions".length())+"/v1/chat/completions";
+        }else if(path.endsWith("/api-ws/v1/realtime")){
+            if("dashscope.aliyuncs.com".equalsIgnoreCase(parsed.host()))targetPath="/compatible-mode/v1/chat/completions";
+            else return null; // Aliyun Workspace WS endpoint has no generic same-host chat completions path.
+        }else if(path.endsWith("/v1/realtime")){
+            targetPath=path.substring(0,path.length()-"/v1/realtime".length())+"/v1/chat/completions";
+        }else if(path.isEmpty() || "/".equals(path)){
+            targetPath=Config.QWEN.equals(provider)?"/compatible-mode/v1/chat/completions":"/v1/chat/completions";
+        }else if(path.endsWith("/v1") || path.endsWith("/compatible-mode/v1")){
+            targetPath=path+"/chat/completions";
+        }else{
+            return null;
+        }
+        return parsed.newBuilder().encodedPath(targetPath).query(null).fragment(null).build().toString();
+    }
+    private static Request chatRequest(String endpoint,String key,JSONObject payload){
+        return new Request.Builder().url(endpoint)
                 .header("Authorization","Bearer "+key).post(RequestBody.create(payload.toString(),JSON)).build();
     }
     private String gemini(int ticket,String key,String context)throws Exception{

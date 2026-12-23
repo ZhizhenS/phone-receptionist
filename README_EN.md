@@ -1,10 +1,10 @@
 [简体中文](./README.md) | **English** | [Changelog / Release Notes](./CHANGELOG.md)
 
-# Phone Receptionist (来电代接) v2.0.0
+# Phone Receptionist (来电代接) v2.0.1
 
 ![Android](https://img.shields.io/badge/Android-14%2B%20(SDK%2034--36)-3DDC84?logo=android&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
-![Release](https://img.shields.io/badge/Release-v2.0.0-brightgreen)
+![Release](https://img.shields.io/badge/Release-v2.0.1-brightgreen)
 
 > **An open-source, on-device AI call screener and anti-spam cockpit built for users in mainland China running Hong Kong, US, Japanese, or Global Android phones.**
 
@@ -35,12 +35,12 @@ Many users in mainland China carry **HK/Global Xiaomi (HyperOS Global), Google P
 
 ---
 
-## Key Features (v2.0.0)
+## Key Features (v2.0.1)
 
-- **5 Global & Domestic Voice Engines + Collapsible Custom Base URL**:
-  - Switch freely among Qwen-Omni-Realtime, Volcengine Doubao, Xiaomi MiMo, OpenAI, and Google Gemini Live, with built-in voice preview and pre-save connectivity checks.
-- **Two-Stage Incoming Call Triage Overlay**:
-  - Pops up during ringing: **Take Over with AI** (left) or **Answer Myself** (right, immediately raises the stock dialer and exits silently).
+- **5 Global & Domestic Voice Engines + 0ms Ringing Prewarm**:
+  - Switch freely among Qwen-Omni-Realtime, Volcengine Doubao, Xiaomi MiMo, OpenAI, and Google Gemini Live; incoming calls immediately prewarm the voice session in parallel so AI takeover responds instantly.
+- **Two-Stage Incoming Call Triage Overlay (2-Row 3-Button Anti-Race Layout)**:
+  - Pops up during ringing (including on lock screen without requiring unlock, just like native phone calls): full-width **Take Over with AI** on top, with **Decline** (bottom-left) and **Answer Myself** (bottom-right), backed by a strict answer/reject mutex so the stock dialer's `CallStyle` heads-up banner never freezes.
   - Live role-tagged transcript (Caller / AI / Owner Guidance), **3 one-tap Quick Guidance Chips** (0 ms local keyword match + fast cloud refinement), manual text steering, hardware mic mute toggle, and **Take Over Now** anytime.
 - **Anti-Spam, Debt-Collector & Dead-Air Auto-Hangup**:
   - Detects AI robocalls, loan/insurance/real-estate pitches, and identity-probing collectors and immediately invokes `finish_call` without small talk or verifying personal details.
@@ -69,7 +69,7 @@ Many users in mainland China carry **HK/Global Xiaomi (HyperOS Global), Google P
 
 ## Quick Start
 
-1. Install `PhoneReceptionist-v2.0.0.apk` from Releases (requires **Android 14 / SDK 34+**).
+1. Install `PhoneReceptionist-v2.0.1.apk` from Releases (requires **Android 14 / SDK 34+**).
 2. Install and start **[Shizuku](https://shizuku.rikka.app/)** (via Wireless Debugging or Root).
 3. Open **Phone Receptionist**:
    - Tap **⚡ One-Tap Setup** to grant call control, overlay, and battery exemptions;

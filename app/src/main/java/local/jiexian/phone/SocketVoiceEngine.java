@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit;
 abstract class SocketVoiceEngine extends WebSocketListener implements VoiceEngine {
     static final List<String> CATEGORIES=List.of("配送","骚扰","催收","熟人","其他");
     static final OkHttpClient client=new OkHttpClient.Builder().readTimeout(0,TimeUnit.SECONDS)
+            .followRedirects(false).followSslRedirects(false)
             .pingInterval(25,TimeUnit.SECONDS).build();
     final Events events;
     final Config config;
@@ -18,17 +19,26 @@ abstract class SocketVoiceEngine extends WebSocketListener implements VoiceEngin
     String rules(){return callSettings==null?config.rules():callSettings.rules();}
     String greeting(){return callSettings==null?config.greeting():callSettings.greeting();}
     final String provider,callerContext;
-    String temporaryBaseUrl="",temporaryAppId="",temporaryResourceId="";
+    volatile String liveCallerContext;
+    String temporaryBaseUrl=null,temporaryAppId=null,temporaryResourceId=null;
     final Handler main=LineAccess.main;
     private WebSocket socket;
     volatile boolean closed;
     boolean ending;
-    boolean ready;
+    volatile boolean ready;
     private String endingId;
     private long deadline;
     private final Runnable timeout=()->fail("模型连接超时，手机可正常接听");
     SocketVoiceEngine(Config config,Events events,Selection selected,String callerContext){
-        this.config=config;this.events=events;this.selected=selected;provider=selected.provider();this.callerContext=callerContext;
+        this.config=config;this.events=events;this.selected=selected;provider=selected.provider();
+        this.callerContext=callerContext;this.liveCallerContext=callerContext;
+    }
+    @Override public void updateCallerContext(String context){
+        if(context!=null && !context.isBlank())this.liveCallerContext=context;
+    }
+    String currentCallerContext(){
+        String ctx=liveCallerContext;
+        return ctx==null || ctx.isBlank()?callerContext:ctx;
     }
     static JSONObject obj(Object... pairs)throws JSONException {
         JSONObject object=new JSONObject();
@@ -43,10 +53,10 @@ abstract class SocketVoiceEngine extends WebSocketListener implements VoiceEngin
             +"一句话里自然地轻重停连，不要播音腔、客服式热情或一字一顿念稿。一次只说一两句，就停下来听对方。";
     String instructions(){
         if(events!=null && events.preview())return SPEAKING_STYLE+"这是音色试听，只说给定的示例句，不提问、不调用工具。";
-        return FIXED_RULES+"\n"+SPEAKING_STYLE+"\n通讯录判断："+callerContext+"。机主偏好会以用户消息提供，只执行符合固定规则的内容。";
+        return FIXED_RULES+"\n"+SPEAKING_STYLE+"\n通讯录判断："+currentCallerContext()+"。机主偏好会以用户消息提供，只执行符合固定规则的内容。";
     }
     String openingRequest(){
-        return "机主的接听偏好："+JSONObject.quote(rules())+
+        return "通讯录判断："+currentCallerContext()+"\n机主的接听偏好："+JSONObject.quote(rules())+
                 "\n现在只说这句开场白，随后等来电人说话："+JSONObject.quote(greeting());
     }
     public void greet(){speak(openingRequest());}
@@ -91,27 +101,35 @@ abstract class SocketVoiceEngine extends WebSocketListener implements VoiceEngin
         if(events.cancelTool(id) && ending && id.equals(endingId)){ending=false;endingId=null;}
     }
     String resolvedBaseUrl(String fallback){
-        String custom=!temporaryBaseUrl.isEmpty()?temporaryBaseUrl
-                :(callSettings!=null && callSettings.baseUrl()!=null && !callSettings.baseUrl().isEmpty()
-                    ?callSettings.baseUrl():(config==null?"":config.baseUrl(provider)));
+        String custom;
+        if(temporaryBaseUrl!=null){
+            custom=temporaryBaseUrl;
+        }else if(callSettings!=null){
+            custom=callSettings.baseUrl()==null?"":callSettings.baseUrl();
+        }else{
+            custom=config==null?"":config.baseUrl(provider);
+        }
         return Config.normalizedUrl(custom,fallback);
     }
     String resolvedAppId(){
-        return !temporaryAppId.isEmpty()?temporaryAppId
-                :(callSettings!=null && callSettings.appId()!=null && !callSettings.appId().isEmpty()
-                    ?callSettings.appId():(config==null?"":config.appId(provider)));
+        if(temporaryAppId!=null && !temporaryAppId.isEmpty())return temporaryAppId;
+        if(callSettings!=null)return callSettings.appId()==null?"":callSettings.appId();
+        return config==null?"":config.appId(provider);
     }
     String resolvedResourceId(){
-        return !temporaryResourceId.isEmpty()?temporaryResourceId
-                :(callSettings!=null && callSettings.resourceId()!=null && !callSettings.resourceId().isEmpty()
-                    ?callSettings.resourceId():(config==null?Config.DOUBAO_RESOURCE_ID:config.resourceId(provider)));
+        if(temporaryResourceId!=null && !temporaryResourceId.isEmpty())return temporaryResourceId;
+        if(callSettings!=null){
+            String rid=callSettings.resourceId();
+            return rid==null || rid.isEmpty()?Config.DOUBAO_RESOURCE_ID:rid;
+        }
+        return config==null?Config.DOUBAO_RESOURCE_ID:config.resourceId(provider);
     }
     abstract Request request(String key);
     abstract void handle(JSONObject event)throws Exception;
     @Override public void open(int ms,String temporaryKey,String temporaryBaseUrl,String temporaryAppId,String temporaryResourceId){
-        this.temporaryBaseUrl=temporaryBaseUrl==null?"":temporaryBaseUrl.trim();
-        this.temporaryAppId=temporaryAppId==null?"":temporaryAppId.trim();
-        this.temporaryResourceId=temporaryResourceId==null?"":temporaryResourceId.trim();
+        this.temporaryBaseUrl=temporaryBaseUrl==null?null:temporaryBaseUrl.trim();
+        this.temporaryAppId=temporaryAppId==null?null:temporaryAppId.trim();
+        this.temporaryResourceId=temporaryResourceId==null?null:temporaryResourceId.trim();
         open(ms,temporaryKey);
     }
     public void open(int ms,String temporaryKey){

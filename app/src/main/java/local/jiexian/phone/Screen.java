@@ -34,8 +34,8 @@ class Screen extends Activity {
     /** Button looks: fill, text and outline colours. {@code GO} is the solid green 「我自己接听」. */
     enum Tone {
         PRIMARY(TEAL,Color.WHITE,0), TONAL(TEAL_WASH,TEAL,TEAL_SOFT), NEUTRAL(SLATE_SOFT,SLATE,0),
-        OUTLINE(CARD,BODY,FIELD_LINE), DANGER(CARD,RED,0xFFFECACA), WARN(AMBER_SOFT,AMBER,0xFFFCD34D),
-        WARN_SOLID(AMBER,Color.WHITE,0), GO(GREEN,Color.WHITE,0), GHOST(0x00000000,TEAL,0);
+        OUTLINE(CARD,BODY,FIELD_LINE), DANGER(CARD,RED,0xFFFECACA), DANGER_SOLID(RED,Color.WHITE,0),
+        WARN(AMBER_SOFT,AMBER,0xFFFCD34D), WARN_SOLID(AMBER,Color.WHITE,0), GO(GREEN,Color.WHITE,0), GHOST(0x00000000,TEAL,0);
         final int fill,text,stroke;
         Tone(int fill,int text,int stroke){this.fill=fill;this.text=text;this.stroke=stroke;}
     }
@@ -82,7 +82,7 @@ class Screen extends Activity {
             return b;
         }
         void paint(Button b,Tone tone){
-            int ripple=tone==Tone.PRIMARY || tone==Tone.WARN_SOLID || tone==Tone.GO?0x40FFFFFF:(tone.text&0x00FFFFFF)|0x26000000;
+            int ripple=tone==Tone.PRIMARY || tone==Tone.WARN_SOLID || tone==Tone.GO || tone==Tone.DANGER_SOLID?0x40FFFFFF:(tone.text&0x00FFFFFF)|0x26000000;
             b.setBackground(pressable(round(tone.fill,14,tone.stroke),14,ripple));
             b.setTextColor(tone.text);
         }

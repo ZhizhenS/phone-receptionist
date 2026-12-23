@@ -11,7 +11,7 @@ final class LineAccess {
     interface Listener { void changed(); }
     static final Handler main=new Handler(Looper.getMainLooper());
     private static final ArrayList<Listener> listeners=new ArrayList<>();
-    static ILineAudio line;
+    static volatile ILineAudio line;
     static String status="正在检查 Shizuku";
     private static boolean initialized;
     private static ServiceConnection connection;
@@ -26,7 +26,9 @@ final class LineAccess {
         boolean current(long ticket,IBinder expected){return generation==ticket && binder==expected;}
     }
     static boolean alive(){
-        return line!=null && line.asBinder().isBinderAlive() && Shizuku.pingBinder();
+        ILineAudio snapshot=line;
+        try{return snapshot!=null && snapshot.asBinder().isBinderAlive() && Shizuku.pingBinder();}
+        catch(RuntimeException e){return false;}
     }
     private static Context app;
     static void watch(Listener listener){listeners.add(listener);}
@@ -95,7 +97,8 @@ final class LineAccess {
                     boolean usable=false;
                     try{
                         String error=telecomAllowed()?"":helper.grantCallAccess();
-                        result=error.isEmpty()?helper.capability():error;
+                        boolean busyCall=PhoneService.hasActiveCall();
+                        result=error.isEmpty()?(busyCall?"电话音频服务已就绪":helper.capability()):error;
                         usable=error.isEmpty() && telecomAllowed() && !result.startsWith("未");
                     }catch(RemoteException | RuntimeException e){result="电话音频服务连接失败";}
                     final String message=result;
@@ -122,8 +125,9 @@ final class LineAccess {
     static void oneTapSetup(Context context,java.util.function.Consumer<String> done){
         new Thread(()->{
             String msg;
-            if(alive()){
-                try{msg="Shizuku 自动配齐："+line.setupSystemPermissions();}
+            ILineAudio snapshot=line;
+            if(snapshot!=null && snapshot.asBinder().isBinderAlive() && Shizuku.pingBinder()){
+                try{msg="Shizuku 自动配齐："+snapshot.setupSystemPermissions();}
                 catch(RemoteException | RuntimeException e){msg="Shizuku 授权失败，请重试";}
             }else{
                 msg=runRootSetup();
@@ -154,8 +158,9 @@ final class LineAccess {
     static void runDiagnostics(java.util.function.Consumer<String> done){
         new Thread(()->{
             String info;
-            if(alive()){
-                try{info=line.deviceDiagnostics();}
+            ILineAudio snapshot=line;
+            if(snapshot!=null && snapshot.asBinder().isBinderAlive() && Shizuku.pingBinder()){
+                try{info=snapshot.deviceDiagnostics();}
                 catch(RemoteException | RuntimeException e){info="无法读取线路诊断信息";}
             }else{
                 String soc=android.os.Build.VERSION.SDK_INT>=31 && android.os.Build.SOC_MODEL!=null

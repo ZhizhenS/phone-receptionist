@@ -8,7 +8,8 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <application android:label="来电代接" android:icon="@drawable/ic_phone" android:theme="@style/AppTheme"
-        android:allowBackup="false" android:usesCleartextTraffic="false">
+        android:allowBackup="false" android:dataExtractionRules="@xml/data_extraction_rules"
+        android:usesCleartextTraffic="false">
         <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
         <provider android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku" android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"
@@ -22,6 +23,7 @@
             <intent-filter><action android:name="android.telecom.InCallService"/></intent-filter>
             <meta-data android:name="android.telecom.IN_CALL_SERVICE_UI" android:value="false" />
             <meta-data android:name="android.telecom.IN_CALL_SERVICE_RINGING" android:value="false" />
+            <meta-data android:name="android.telecom.INCLUDE_SELF_MANAGED_CALLS" android:value="true" />
         </service>
         <receiver android:name=".PhoneAction" android:exported="false" />
     </application>

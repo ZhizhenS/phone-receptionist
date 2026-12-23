@@ -72,7 +72,9 @@ class OpenAiLiveEngine extends SocketVoiceEngine {
     private boolean instruct(String text,String id)throws JSONException{
         return send(obj("type","session.instructions.append","delegation_id",JSONObject.NULL,"event_id",id,"content",text));
     }
-    @Override String openingRequest(){return "现在用普通话只说这句开场白，随后听对方说："+JSONObject.quote(greeting());}
+    @Override String openingRequest(){
+        return "通讯录判断："+currentCallerContext()+"\n现在用普通话只说这句开场白，随后听对方说："+JSONObject.quote(greeting());
+    }
     void onMain(Runnable action){main.post(action);}
     public void speak(String instruction){
         try{

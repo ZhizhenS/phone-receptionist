@@ -10,24 +10,28 @@ import android.telecom.*;
 import java.util.UUID;
 
 public final class PhoneService extends InCallService {
-    static PhoneService current;
+    static volatile PhoneService current;
     static long testUntil;
     static String lastStatus="";
     static final int NOTICE=701, ERROR_NOTICE=702;
     static final String CHANNEL="line-status";
     Config config;
     private boolean channelCreated;
-    private Call target;
+    private volatile Call target;
     private PowerManager.WakeLock callWake;
     private void releaseWake(){
         if(callWake!=null && callWake.isHeld())callWake.release();
         callWake=null;
     }
     private String id="",text="",lastCaller="",phase="";
-    private boolean saved,answerSent,audioStarted,test;
+    private boolean saved,answerSent,audioStarted,test,endRequested,disconnecting,ringerSilenced;
     private SilenceMonitor silence;
     private DisconnectRetry backup;
     private boolean handback;
+    private final Runnable endWatchdog=()->{
+        if(target!=null && (endRequested || disconnecting || alreadyDisconnecting(this.outcome.sent,target.getDetails().getState())))
+            release(endRequested?"已拒接来电":endReason(target),false);
+    };
     private final MicState mic=new MicState();
     static final class MicState {
         boolean owned,original,muted,actual,requested,awaitingAck;
@@ -185,7 +189,7 @@ public final class PhoneService extends InCallService {
     };
     private final Runnable saveText=()->save(false,"通话中");
     private final Runnable autoAnswer=()->{
-        if(ringing() && !running() && lookup!=null && lookup.claimAutomatic(
+        if(!endRequested && !ringerSilenced && ringing() && !running() && lookup!=null && lookup.claimAutomatic(
                 SystemClock.uptimeMillis()>=ringDue,config.auto() || armed(),onlyCompetingCall(target),mayAutoAnswer())){
             automaticAttempt=true;
             begin(armed());
@@ -213,9 +217,9 @@ public final class PhoneService extends InCallService {
         @Override public void onStateChanged(Call call,int state){if(call==target)stateChanged(state);}
     };
     private final LineAccess.Listener accessUpdate=()->{
-        if(startup!=null && model==null && !LineAccess.alive())closeModel();
         if(!handback && (answerSent || model!=null) && !hasLine())failure("电话音频服务已断开");
-        else if(ringing() && !running() && SystemClock.uptimeMillis()>=ringDue)autoAnswer.run();
+        else if(!endRequested && !disconnecting && !ringerSilenced && ringing() && !running() && lookup!=null && lookup.resolved
+                && SystemClock.uptimeMillis()>=ringDue)autoAnswer.run();
     };
     /** Every state, caption or draft refresh also redraws the in-call overlay (watched after accessUpdate). */
     private final LineAccess.Listener overlayUpdate=this::refreshOverlay;
@@ -236,8 +240,24 @@ public final class PhoneService extends InCallService {
     static void arm(boolean enable){testUntil=enable?SystemClock.elapsedRealtime()+120000:0;LineAccess.refresh();}
     static boolean matchesCall(String expected,String active){return !active.isEmpty() && active.equals(expected);}
     boolean matches(String value){return matchesCall(value,activeRecordId());}
-    boolean ringing(){return target!=null && target.getDetails().getState()==Call.STATE_RINGING;}
-    boolean running(){return answerSent || model!=null || (lookup!=null && lookup.manualPending);}
+    static boolean hasActiveCall(){
+        PhoneService s=current;
+        return s!=null && s.target!=null;
+    }
+    boolean hasLiveCall(){return target!=null;}
+    boolean endRequested(){return endRequested;}
+    static boolean canAnswerRinging(boolean endRequested,int state,DisconnectCause cause){
+        return canAnswerRinging(endRequested,state,cause==null?DisconnectCause.UNKNOWN:cause.getCode());
+    }
+    static boolean canAnswerRinging(boolean endRequested,int state,int disconnectCode){
+        return !endRequested && state==Call.STATE_RINGING && disconnectCode==DisconnectCause.UNKNOWN;
+    }
+    boolean ringing(){
+        if(target==null || endRequested || disconnecting)return false;
+        Call.Details d=target.getDetails();
+        return canAnswerRinging(false,d.getState(),d.getDisconnectCause());
+    }
+    boolean running(){return !endRequested && !disconnecting && (answerSent || model!=null || (lookup!=null && lookup.manualPending));}
     String activeRecordId(){return target==null?"":id;}
     boolean coachingAvailable(){
         return mediaCallId!=null && audioStarted && !test && model!=null && !outcome.sent && !streamLoss.pending()
@@ -348,8 +368,47 @@ public final class PhoneService extends InCallService {
     private final Runnable deferredInit=()->{
         if(current!=this)return;
         LineAccess.connect();
-        ensureChannel(getSystemService(NotificationManager.class));
+        NotificationManager nm=getSystemService(NotificationManager.class);
+        ensureChannel(nm);
+        if(nm!=null && target==null)nm.cancel(NOTICE);
+        recoverOrphanedMute();
     };
+    static String muteRecoveryKey(Call.Details d){
+        if(d==null)return "";
+        long connected=d.getConnectTimeMillis();
+        Uri h=d.getHandle();
+        String raw=(h==null?"":h.toString())+"|"+connected+"|"+d.getCallDirection();
+        try{
+            byte[] digest=java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return android.util.Base64.encodeToString(digest,android.util.Base64.NO_WRAP);
+        }catch(java.security.NoSuchAlgorithmException impossible){throw new AssertionError(impossible);}
+    }
+    private void recoverOrphanedMute(){
+        if(config==null || !config.micMutedByApp() || target!=null)return;
+        long age=System.currentTimeMillis()-config.micMutedAtMs();
+        String expectedKey=config.micCallKey();
+        if(expectedKey.isEmpty() || age<0 || age>3_600_000L){
+            config.clearMicMutedByApp();
+            return;
+        }
+        java.util.List<Call> calls;
+        try{calls=getCalls();}catch(RuntimeException unavailable){return;}
+        if(calls==null || calls.isEmpty())return; // Wait for onCallAdded or confirm on next call event.
+        Call matchedActive=null;
+        for(Call c:calls){
+            Call.Details d=c.getDetails();
+            if(d.getState()==Call.STATE_ACTIVE && expectedKey.equals(muteRecoveryKey(d))){
+                matchedActive=c;
+                break;
+            }
+        }
+        if(matchedActive!=null && onlyCompetingCall(matchedActive)){
+            try{setMuted(config.micOriginalMuted());}catch(RuntimeException ignored){}
+        }
+        // Telecom already populated current calls; clear flag whether restored or superseded by multi-call/ended state.
+        config.clearMicMutedByApp();
+    }
     private void ensureChannel(NotificationManager nm){
         if(channelCreated)return;
         nm.createNotificationChannel(new NotificationChannel(CHANNEL,"来电代接",NotificationManager.IMPORTANCE_DEFAULT));
@@ -397,6 +456,20 @@ public final class PhoneService extends InCallService {
     }
     @Override public void onCallAdded(Call call){
         super.onCallAdded(call);
+        if(target==null && config!=null && config.micMutedByApp()){
+            Call.Details incomingDetails=call.getDetails();
+            int st=incomingDetails.getState();
+            String expectedKey=config.micCallKey();
+            long age=System.currentTimeMillis()-config.micMutedAtMs();
+            if(!expectedKey.isEmpty() && age>=0 && age<=3_600_000L
+                    && st==Call.STATE_ACTIVE && onlyCompetingCall(call)
+                    && expectedKey.equals(muteRecoveryKey(incomingDetails))){
+                try{setMuted(config.micOriginalMuted());}catch(RuntimeException ignored){}
+                config.clearMicMutedByApp();
+            }else if(st!=Call.STATE_CONNECTING || age>3_600_000L || expectedKey.isEmpty()){
+                config.clearMicMutedByApp();
+            }
+        }
         if(target!=null){
             switch(additionalCall(target,call,getCalls(),PhoneService::competingCall)){
                 case IGNORE -> {return;}
@@ -410,7 +483,7 @@ public final class PhoneService extends InCallService {
                 account==null?null:account.getComponentName().getPackageName(),d.getCallProperties()))return;
 
         prepareLookup(new ContactsHelper.Lookup(identity(d)));
-        target=call;id=UUID.randomUUID().toString();lastStatus="";
+        target=call;id=UUID.randomUUID().toString();lastStatus="";endRequested=false;disconnecting=false;ringerSilenced=false;
         ringDue=SystemClock.uptimeMillis()+config.ringDelaySec()*1000L;
         call.registerCallback(callback,main);
         CallOverlay.newCall(this);
@@ -421,7 +494,27 @@ public final class PhoneService extends InCallService {
         getSystemService(NotificationManager.class).cancel(ERROR_NOTICE);
         showNotice(false);
         startLookup(call,lookup);
+        prewarmOnRing();
         if(!CallOverlay.showing())LineAccess.refresh();
+    }
+    private void prewarmOnRing(){
+        if(target==null || endRequested || armed() || startup!=null || config==null || !config.hasCredentials(config.engine()))return;
+        if(!onlyCompetingCall(target))return;
+        ContactsHelper.Identity caller=lookup!=null?lookup.identity:identity(target.getDetails());
+        startup=prepareSession(currentVoiceSettings(caller));
+        startup.open();
+    }
+    @Override public void onSilenceRinger(){
+        super.onSilenceRinger();
+        ringerSilenced=true;
+        main.removeCallbacks(autoAnswer);
+        if(automaticAttempt && !answerSent){
+            automaticAttempt=false;
+            closeModel();
+            if(ringing())phase="已静音铃声，自动代接已暂停";
+            showNotice(false);
+            LineAccess.refresh();
+        }
     }
     private void prepareLookup(ContactsHelper.Lookup request){
         main.removeCallbacks(autoAnswer);
@@ -453,11 +546,11 @@ public final class PhoneService extends InCallService {
                     case STRANGER -> "陌生来电，手机响铃中";
                     case UNAVAILABLE -> ContactsHelper.allowed(this)?"无法确定来电是否为通讯录联系人，可手动代接":"请授予通讯录权限，可手动代接";
                 };
-                if(!armed() && onlyCompetingCall(target) && LineAccess.alive() && config.hasCredentials(config.engine())){
+                if(!armed() && !endRequested && onlyCompetingCall(target) && config.hasCredentials(config.engine())){
                     startup=prepareSession(currentVoiceSettings(identity));
                     startup.open();
                 }
-                if(found==ContactsHelper.Match.STRANGER)main.postAtTime(autoAnswer,ringDue);
+                if(!endRequested && !ringerSilenced && found==ContactsHelper.Match.STRANGER)main.postAtTime(autoAnswer,ringDue);
                 showNotice(false);LineAccess.refresh();
             });
         },"caller-lookup").start();
@@ -471,14 +564,16 @@ public final class PhoneService extends InCallService {
         return outcome.endReason(cause==null?DisconnectCause.UNKNOWN:cause.getCode());
     }
     static boolean actionAllowed(String command,int state,boolean disconnectRequested){
-        return state!=Call.STATE_DISCONNECTED &&
-                ("take".equals(command) || (!disconnectRequested && state!=Call.STATE_DISCONNECTING));
+        if(state==Call.STATE_DISCONNECTED)return false;
+        if("take".equals(command))return true;
+        return !disconnectRequested && state!=Call.STATE_DISCONNECTING;
     }
     void action(String command,String expectedCallId){
         if(!matches(expectedCallId))return;
         int state=target.getDetails().getState();
         if(state==Call.STATE_DISCONNECTED){release(endReason(target),false);return;}
-        if(!actionAllowed(command,state,outcome.sent))return;
+        if("reject".equals(command)){rejectCurrentCall();return;}
+        if(endRequested || !actionAllowed(command,state,outcome.sent))return;
         if("answer".equals(command) && ringing() && !running()){
             if(lookup!=null && !lookup.resolved){
                 lookup.manualPending=true;showNotice(false);LineAccess.refresh();
@@ -496,13 +591,41 @@ public final class PhoneService extends InCallService {
         }
         if("self".equals(command))answerMyself();
     }
+    private void rejectCurrentCall(){
+        if(target==null || endRequested)return;
+        endRequested=true;
+        outcome.ownerIntervened=true;
+        automaticAttempt=false;
+        main.removeCallbacks(autoAnswer);
+        if(lookup!=null)lookup.manualPending=false;
+        closeModel();
+        NotificationManager nm=getSystemService(NotificationManager.class);
+        if(nm!=null)ResultNotice.clearServiceNotices(nm::cancel);
+        Call call=target;
+        Call.Details d=call.getDetails();
+        int state=d.getState();
+        try{
+            if(canAnswerRinging(false,state,d.getDisconnectCause())){
+                call.reject(Call.REJECT_REASON_DECLINED);
+            }else if(state!=Call.STATE_DISCONNECTING && state!=Call.STATE_DISCONNECTED){
+                call.disconnect();
+            }
+        }catch(RuntimeException unavailable){
+            android.util.Log.w("ReceptionistVoice","系统暂未接受拒接请求",unavailable);
+        }
+        phase="已拒接来电";
+        main.removeCallbacks(endWatchdog);
+        main.postDelayed(endWatchdog,5000);
+        LineAccess.refresh();
+        refreshOverlay();
+    }
     /**
      * 「我自己接听」: stops automatic answering and any unanswered engine, picks the ringing call up,
      * brings the system in-call screen forward and silently drops tracking (no record, no error,
      * microphone untouched), which also removes the overlay.
      */
     private void answerMyself(){
-        if(target==null)return;
+        if(target==null || endRequested)return;
         if(answerSent){action("take",id);return;} // The receptionist already answered: a plain hand-over.
         getSystemService(NotificationManager.class).cancel(ERROR_NOTICE);
         main.removeCallbacks(autoAnswer);
@@ -513,9 +636,9 @@ public final class PhoneService extends InCallService {
         showSystemCallScreen();
         release("",false);
     }
-    void reevaluateAutoAnswer(){autoAnswer.run();}
+    void reevaluateAutoAnswer(){if(!endRequested){ringerSilenced=false;autoAnswer.run();}}
     private void begin(boolean echo){
-        if(!ringing() || running() || !onlyCompetingCall(target))return;
+        if(endRequested || !ringing() || running() || !onlyCompetingCall(target))return;
         ContactsHelper.Identity caller=identity(target.getDetails());
         if(lookup!=null && !lookup.identity.equals(caller)){
             lookup.manualPending=!automaticAttempt;
@@ -527,12 +650,13 @@ public final class PhoneService extends InCallService {
         test=echo;
         if(test){closeModel();arm(false);answer();return;}
         final String callId=id;
-        startup=prepareSession(currentVoiceSettings(caller));
+        VoiceEngine.CallSettings voiceSettings=currentVoiceSettings(caller);
+        startup=prepareSession(voiceSettings);
         CallStartup session=startup;
         model=session.engine;
         startSilence();
         phase="正在连接实时语音";
-        chips=new QuickChips(config,()->{if(matches(callId))LineAccess.refresh();},(category,reason)->{
+        chips=new QuickChips(config,voiceSettings,()->{if(matches(callId))LineAccess.refresh();},(category,reason)->{
             if(startup==session && matches(callId) && coachingAvailable() && allowsVerdict(
                     lookup==null?null:lookup.result,outcome.ownerIntervened,guidePending())){
                 String fallback="催收".equals(category)?"识别为催收来电，自动挂断":"识别为推销或 AI 外呼，自动挂断";
@@ -648,12 +772,12 @@ public final class PhoneService extends InCallService {
         catch(RemoteException | RuntimeException e){outputLost.run();return 0;}
     }
     private void answer() {
-        if(!ringing() || !onlyCompetingCall(target)){release("用户或系统已接手",false);return;}
+        if(endRequested || !ringing() || !onlyCompetingCall(target)){release("用户或系统已接手",false);return;}
         ContactsHelper.Identity caller=identity(target.getDetails());
         if(lookup!=null && !lookup.identity.equals(caller)){
             identify(target,caller);return;
         }
-        if(automaticAttempt && (!mayAutoAnswer() || (!config.auto() && !test))){
+        if(automaticAttempt && (ringerSilenced || !mayAutoAnswer() || (!config.auto() && !test))){
             failure("已停止自动代接");return;
         }
         if(!hasLine()){failure("电话音频已断开");return;}
@@ -664,11 +788,29 @@ public final class PhoneService extends InCallService {
     }
     private void stateChanged(int state){
         if(state==Call.STATE_ACTIVE){
+            if(endRequested){
+                requestDisconnect(target);
+                main.removeCallbacks(endWatchdog);
+                main.postDelayed(endWatchdog,3000);
+                refreshOverlay();
+                return;
+            }
             if(!answerSent){release("已由本人或其他应用接听",false);return;}
             if(!handback && !outcome.sent && line==null && opening==null)startAudio();
         }else if(state==Call.STATE_DISCONNECTING){
+            disconnecting=true;
+            cancelBackup();
             cancelStreamLoss();
-            main.removeCallbacks(silenceCheck);main.removeCallbacks(drain);
+            main.removeCallbacks(silenceCheck);main.removeCallbacks(drain);main.removeCallbacks(autoAnswer);
+            closeModel();
+            closeLine();
+            if(mic.owned){setMuted(mic.release());if(config!=null)config.clearMicMutedByApp();}
+            releaseWake();
+            NotificationManager nm=getSystemService(NotificationManager.class);
+            if(nm!=null)nm.cancel(NOTICE);
+            main.removeCallbacks(endWatchdog);
+            main.postDelayed(endWatchdog,5000);
+            LineAccess.refresh();
         }else if(state==Call.STATE_DISCONNECTED || state==Call.STATE_HOLDING){
             release(state==Call.STATE_HOLDING?"通话已保留":endReason(target),false);
         }
@@ -695,7 +837,9 @@ public final class PhoneService extends InCallService {
         final String callId=id;
         Boolean muted=microphoneMuted();
         if(muted==null){failure("无法确认话筒静音状态");return;}
-        mic.acquire(muted);setMuted(true);
+        mic.acquire(muted);
+        if(config!=null && target!=null)config.markMicMutedByApp(muted,muteRecoveryKey(target.getDetails()),System.currentTimeMillis());
+        setMuted(true);
         if(!hasLine()){failure("电话音频服务已断开");return;}
         boolean record=!test && config.recording();
         if(!test)startSilence();
@@ -767,7 +911,7 @@ public final class PhoneService extends InCallService {
         handback=true;phase=outcome.hangupFailed();
         if(talkLimit!=null){main.removeCallbacks(talkLimit);talkLimit.cancel();}
         closeLine();
-        if(mic.owned)setMuted(mic.release());
+        if(mic.owned){setMuted(mic.release());if(config!=null)config.clearMicMutedByApp();}
         lastStatus=phase;
         save(false,phase);showNotice(false);showNotice(true);LineAccess.refresh();
     }
@@ -821,17 +965,20 @@ public final class PhoneService extends InCallService {
         if(close!=null)audioWorker.execute(()->{close.close();main.post(LineAccess::refresh);});
     }
     private void release(String state,boolean showReason){
-        cancelBackup();main.removeCallbacks(silenceCheck);
-        releaseWake();
-        if(target==null)return;
-        cancelStreamLoss();
+        cancelBackup();main.removeCallbacks(silenceCheck);main.removeCallbacks(endWatchdog);
         main.removeCallbacks(autoAnswer);main.removeCallbacks(lineTimeout);main.removeCallbacks(acceptTimeout);
         main.removeCallbacks(drain);main.removeCallbacks(saveText);
+        releaseWake();
+        NotificationManager nm=getSystemService(NotificationManager.class);
+        if(nm!=null)ResultNotice.clearServiceNotices(nm::cancel);
+        if(target==null){endRequested=false;disconnecting=false;ringerSilenced=false;return;}
+        cancelStreamLoss();
         if(talkLimit!=null){main.removeCallbacks(talkLimit);talkLimit.cancel();talkLimit=null;}
         closeModel();
         mediaCallId=null;
         closeLine();
-        if(mic.owned)setMuted(mic.release());
+        if(mic.owned){setMuted(mic.release());if(config!=null)config.clearMicMutedByApp();}
+        else if(config!=null)config.clearMicMutedByApp();
         target.unregisterCallback(callback);
         CallNotes notes=outcome.notes;
         if(SilenceMonitor.END_REASON.equals(state) && notes.note.isBlank())notes.note="连续询问无人应答，自动挂断";
@@ -840,8 +987,7 @@ public final class PhoneService extends InCallService {
         if(saved && ResultNotice.eligible(audioStarted,test,notes.category,state,heardCaller))ResultNotice.publish(this,id,false);
         silence=null;handback=false;
         if(saved && audioStarted && !test)DeepSeekSummary.afterCall(config,id,notes.category,notes.note,text);
-        automaticAttempt=false;
-        ResultNotice.clearServiceNotices(getSystemService(NotificationManager.class)::cancel);
+        automaticAttempt=false;endRequested=false;disconnecting=false;ringerSilenced=false;
         target=null;answerSent=false;audioStarted=false;test=false;saved=false;outcome.reset();expectedLine=null;lookup=null;phase="";text="";lastCaller="";
         if(showReason || !state.equals("已由本人或其他应用接听"))lastStatus=state;
         LineAccess.refresh();
@@ -849,17 +995,28 @@ public final class PhoneService extends InCallService {
     }
     private void showNotice(boolean error){
         if(checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)return;
+        NotificationManager nm=getSystemService(NotificationManager.class);
+        if(!error && (endRequested || disconnecting || (ringing() && !running() && CallOverlay.showing()))){
+            if(nm!=null)nm.cancel(NOTICE);
+            return;
+        }
         PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b=new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.ic_phone).setContentIntent(open)
-                .setOnlyAlertOnce(true).setVisibility(Notification.VISIBILITY_PRIVATE).setShowWhen(false)
+                .setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_SERVICE)
+                .setTimeoutAfter(error?120_000L:(running()?MAX_TALK_MS+60_000L:90_000L))
+                .setVisibility(Notification.VISIBILITY_PRIVATE).setShowWhen(false)
                 .setContentTitle(error?"来电代接需要处理":"来电代接").setContentText(error?lastStatus:phase).setOngoing(!error).setAutoCancel(error);
         if(!error){
             String action=running()?"take":"answer";
             Intent command=new Intent(this,PhoneAction.class).setAction(action).putExtra("id",id);
             PendingIntent pi=PendingIntent.getBroadcast(this,id.hashCode(),command,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
             b.addAction(new Notification.Action.Builder(null,running()?"本人接手":"让接线员接",pi).build());
+            if(!running()){
+                Intent rej=new Intent(this,PhoneAction.class).setAction("reject").putExtra("id",id);
+                PendingIntent rpi=PendingIntent.getBroadcast(this,id.hashCode()^0x5A5A5A5A,rej,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
+                b.addAction(new Notification.Action.Builder(null,"拒接",rpi).build());
+            }
         }
-        NotificationManager nm=getSystemService(NotificationManager.class);
         ensureChannel(nm);
         nm.notify(error?ERROR_NOTICE:NOTICE,b.build());
     }

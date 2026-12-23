@@ -10,7 +10,7 @@ import java.util.function.Function;
 /** One ringing call and caller identity. All transitions run on the Telecom main thread. */
 final class CallStartup {
     final VoiceEngine engine;
-    private final VoiceEngine.CallSettings settings;
+    private VoiceEngine.CallSettings settings;
     private boolean opened, ready, manual, answered, greeted, closed;
     private BooleanSupplier answer;
     private Runnable greet;
@@ -29,10 +29,25 @@ final class CallStartup {
     }
     static CallStartup prepare(CallStartup warming,VoiceEngine.CallSettings settings,Function<CallStartup,VoiceEngine> create){
         if(warming!=null){
-            if(!warming.closed && warming.settings.equals(settings))return warming;
+            if(!warming.closed && (warming.settings.equals(settings) || warming.refinePendingCaller(settings)))return warming;
             warming.close();
         }
         return new CallStartup(settings,create);
+    }
+    private boolean refinePendingCaller(VoiceEngine.CallSettings next){
+        if(next==null || !"尚未确定".equals(settings.callerContext()))return false;
+        boolean sameConfig=Objects.equals(settings.selection(),next.selection())
+                && Objects.equals(settings.encryptedKey(),next.encryptedKey())
+                && Objects.equals(settings.rules(),next.rules())
+                && Objects.equals(settings.greeting(),next.greeting())
+                && Objects.equals(settings.baseUrl(),next.baseUrl())
+                && Objects.equals(settings.appId(),next.appId())
+                && Objects.equals(settings.resourceId(),next.resourceId());
+        if(!sameConfig)return false;
+        this.settings=next;
+        engine.updateCallerContext(next.callerContext());
+        if(engine instanceof SocketVoiceEngine sock)sock.callSettings=next;
+        return true;
     }
     void open(){
         if(!opened && !closed){

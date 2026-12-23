@@ -1,10 +1,10 @@
 **简体中文** | [English](./README_EN.md) | [更新日志 / Release Notes](./CHANGELOG.md)
 
-# 来电代接（Phone Receptionist）v2.0.0
+# 来电代接（Phone Receptionist）v2.0.1
 
 ![Android](https://img.shields.io/badge/Android-14%2B%20(SDK%2034--36)-3DDC84?logo=android&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
-![Release](https://img.shields.io/badge/Release-v2.0.0-brightgreen)
+![Release](https://img.shields.io/badge/Release-v2.0.1-brightgreen)
 
 > **专为在中国大陆日常使用港版 / 美版 / 日版 / 国际版 Android 手机的用户打造的开源端侧 AI 来电代接与防骚扰操控舱。**
 
@@ -35,12 +35,12 @@
 
 ---
 
-## 核心特性（v2.0.0）
+## 核心特性（v2.0.1）
 
-- **海内外五大实时语音引擎 + 可折叠自定义 Base URL**：
-  - 覆盖阿里云百炼、字节豆包、小米 MiMo、OpenAI、Google Gemini 五大实时语音方案，支持设置页一键试听音色与保存前连通性测试。
-- **两段式来电分流悬浮窗**：
-  - 响铃期第一时间弹窗：左 **「立即 AI 接管」**、右 **「我自己接听」**（点自己接听立即拉起系统通话并静默退出，不留记录）。
+- **海内外五大实时语音引擎 + 响铃 0ms 瞬时预连**：
+  - 覆盖阿里云百炼、字节豆包、小米 MiMo、OpenAI、Google Gemini 五大实时语音方案；来电响铃第一时间后台并发预连模型，点击接管零冷启动等待。
+- **两段式来电分流悬浮窗（上一下二防撞车三按钮）**：
+  - 响铃期第一时间弹窗：上排通栏主按钮 **「立即 AI 接管」**，下排左红 **「拒接」**、右绿 **「我自己接听」**（内置接听/拒接硬互斥锁，彻底消除系统来电横幅卡死；锁屏下与原生电话一致免解锁直接操作）。
   - 代接中实时滚动分角色字幕（来电 / 代接 / 机主指导）、**3 枚一键指导胶囊**（0ms 本机关键词 + 云端零思考模型精炼）、手打文字指导、物理麦克风开关、**「本人接手」**随时切回。
 - **防骚扰 / 催收 / 空响自动挂断**：
   - 识别 AI 外呼、贷款/保险/房产推销或盘问姓名的催收电话，第一时间调用 `finish_call` 挂断，不寒暄不核实身份；
@@ -69,7 +69,7 @@
 
 ## 快速上手
 
-1. 下载并安装 Release 中的 `PhoneReceptionist-v2.0.0.apk`（最低 Android 14 / SDK 34）。
+1. 下载并安装 Release 中的 `PhoneReceptionist-v2.0.1.apk`（最低 Android 14 / SDK 34）。
 2. 安装并启动 **[Shizuku](https://shizuku.rikka.app/)**（无线调试或 Root 模式均可）。
 3. 打开「来电代接」首页：
    - 点 **「⚡ 一键配齐防杀与悬浮窗」**，自动授予通话接管、悬浮窗及防杀白名单；

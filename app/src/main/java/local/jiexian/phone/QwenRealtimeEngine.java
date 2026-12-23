@@ -15,9 +15,11 @@ class QwenRealtimeEngine extends SocketVoiceEngine {
     private record Speaker(String role,String words){}
     private final Set<String> handledCalls=new HashSet<>();
     private final Set<String> cancelledResponseIds=new HashSet<>();
+    private final Set<String> pendingGuideItems=new HashSet<>();
+    private final ArrayDeque<Integer> requestedGenerations=new ArrayDeque<>();
     private String lastCaller="",silenceRequest="",activeResponseId="";
-    private boolean responseActive,callerSpeaking,pendingTurn,silenceInFlight;
-    private int silenceSeq,turnSeq,guideGeneration,activeResponseGeneration;
+    private boolean responseActive,callerSpeaking,pendingTurn,silenceInFlight,previewAudioHeard;
+    private int silenceSeq,turnSeq,guideGeneration,confirmedGuideGeneration,activeResponseGeneration,vadTurnGeneration,inFlightCreates;
 
     QwenRealtimeEngine(Config config,Events events,String context,Selection selected){
         super(config,events,selected,context);
@@ -73,13 +75,17 @@ class QwenRealtimeEngine extends SocketVoiceEngine {
     }
 
     @Override public boolean promptSilence(int attempt){
-        if(!ready || closed || ending || responseActive || callerSpeaking)return false;
+        if(!ready || closed || ending || responseActive || inFlightCreates>0 || callerSpeaking || !pendingGuideItems.isEmpty())return false;
         try{
             if(!send(userMessage(silencePrompt(attempt))))return false;
             String cmd="qwen-silence-"+(++silenceSeq);
             silenceRequest=cmd;
             silenceInFlight=true;
+            requestedGenerations.addLast(guideGeneration);
+            inFlightCreates++;
             if(!send(obj("type","response.create","event_id",cmd))){
+                inFlightCreates--;
+                requestedGenerations.pollLast();
                 silenceInFlight=false;silenceRequest="";return false;
             }
             return true;
@@ -92,9 +98,15 @@ class QwenRealtimeEngine extends SocketVoiceEngine {
         String trimmed=text==null?"":text.trim();
         if(trimmed.isEmpty() || !ready || closed)return false;
         try{
-            if(!send(userMessage(guidePrompt(trimmed))))return false;
+            int nextGen=guideGeneration+1;
+            String guideItemId="qwen-guide-"+nextGen;
+            JSONObject msg=userMessage(guidePrompt(trimmed));
+            msg.put("event_id",guideItemId);
+            msg.getJSONObject("item").put("id",guideItemId);
+            if(!send(msg))return false;
             resumeConversation();
-            guideGeneration++;
+            guideGeneration=nextGen;
+            pendingGuideItems.add(guideItemId);
             line("guide-"+(++turnSeq),"机主指导",trimmed,false);
             events.guideAccepted(trimmed);
             if(responseActive){
@@ -117,9 +129,27 @@ class QwenRealtimeEngine extends SocketVoiceEngine {
     }
 
     private void flushReply()throws JSONException{
-        if(!ready || closed || ending || responseActive || callerSpeaking || !pendingTurn)return;
+        if(!ready || closed || ending || responseActive || inFlightCreates>0 || callerSpeaking || !pendingTurn || !pendingGuideItems.isEmpty())return;
         pendingTurn=false;
-        send(obj("type","response.create"));
+        requestedGenerations.addLast(guideGeneration);
+        inFlightCreates++;
+        if(!send(obj("type","response.create"))){
+            inFlightCreates--;
+            requestedGenerations.pollLast();
+        }
+    }
+
+    private boolean isCancelledEvent(JSONObject e){
+        String rid=e.optString("response_id");
+        if(!rid.isEmpty() && cancelledResponseIds.contains(rid))return true;
+        if(rid.isEmpty() && activeResponseId.isEmpty() && !responseActive)return false;
+        return !pendingGuideItems.isEmpty() || activeResponseGeneration!=guideGeneration;
+    }
+
+    static boolean isRecoverableQwenError(String code,String msg){
+        String combined=((code==null?"":code)+" "+(msg==null?"":msg)).toLowerCase(Locale.ROOT);
+        return combined.contains("cancel") || combined.contains("no active response")
+                || combined.contains("already has an active response");
     }
 
     private void line(String id,String role,String words,boolean append){
@@ -148,12 +178,29 @@ class QwenRealtimeEngine extends SocketVoiceEngine {
         switch(type){
             case "session.created" -> configure();
             case "session.updated" -> {connected();flushReply();}
+            case "conversation.item.created","conversation.item.added" -> {
+                JSONObject item=e.optJSONObject("item");
+                String createdId=item==null?itemId:item.optString("id",itemId);
+                if(!createdId.isEmpty() && pendingGuideItems.remove(createdId)){
+                    confirmedGuideGeneration=guideGeneration;
+                    flushReply();
+                }
+            }
             case "response.created" -> {
                 JSONObject resp=e.optJSONObject("response");
                 activeResponseId=resp==null?"":resp.optString("id");
-                activeResponseGeneration=guideGeneration;
+                Integer reqGen=requestedGenerations.pollFirst();
+                if(reqGen!=null && inFlightCreates>0)inFlightCreates--;
+                activeResponseGeneration=reqGen!=null?reqGen
+                        :(!pendingGuideItems.isEmpty()?confirmedGuideGeneration:vadTurnGeneration);
                 responseActive=true;
-                if(silenceInFlight)events.silenceReceipt(silenceRequest,true);
+                if(activeResponseGeneration!=guideGeneration){
+                    if(!activeResponseId.isEmpty())cancelledResponseIds.add(activeResponseId);
+                    send(obj("type","response.cancel"));
+                }else{
+                    if(pendingGuideItems.isEmpty())pendingTurn=false;
+                    if(silenceInFlight)events.silenceReceipt(silenceRequest,true);
+                }
             }
             case "input_audio_buffer.speech_started" -> {
                 callerSpeaking=true;
@@ -165,25 +212,38 @@ class QwenRealtimeEngine extends SocketVoiceEngine {
                     }
                 }
             }
-            case "input_audio_buffer.speech_stopped" -> callerSpeaking=false;
+            case "input_audio_buffer.speech_stopped" -> {
+                callerSpeaking=false;
+                vadTurnGeneration=!pendingGuideItems.isEmpty()?confirmedGuideGeneration:guideGeneration;
+                if(!events.preview()){
+                    if(pendingGuideItems.isEmpty() && vadTurnGeneration==guideGeneration)pendingTurn=false;
+                    requestedGenerations.addLast(vadTurnGeneration);
+                    inFlightCreates++;
+                }
+            }
             case "conversation.item.input_audio_transcription.delta","conversation.item.input_audio_transcription.completed" -> {
                 boolean delta=type.endsWith(".delta");
                 String words=e.optString(delta?"delta":"transcript");
                 if(!words.isEmpty())line(itemId.isEmpty()?"caller-"+(++turnSeq):itemId,"来电",words,delta);
             }
             case "response.audio.delta","response.output_audio.delta" -> {
-                if(ending)break;
+                if(ending || isCancelledEvent(e))break;
                 String b64=e.optString("delta");
                 if(!b64.isEmpty()){
                     byte[] pcm=Base64.getDecoder().decode(b64);
-                    if(pcm.length>0)events.play(pcm,silenceInFlight?silenceRequest:"");
+                    if(pcm.length>0){
+                        previewAudioHeard=true;
+                        events.play(pcm,silenceInFlight?silenceRequest:"");
+                    }
                 }
             }
             case "response.audio_transcript.delta","response.output_audio_transcript.delta" -> {
+                if(isCancelledEvent(e))break;
                 String delta=e.optString("delta");
                 if(!delta.isEmpty())line(itemId.isEmpty()?"agent-"+turnSeq:itemId,"代接",delta,true);
             }
             case "response.audio_transcript.done","response.output_audio_transcript.done" -> {
+                if(isCancelledEvent(e))break;
                 String full=e.optString("transcript");
                 if(!full.isEmpty())line(itemId.isEmpty()?"agent-"+turnSeq:itemId,"代接",full,false);
             }
@@ -199,21 +259,30 @@ class QwenRealtimeEngine extends SocketVoiceEngine {
                 boolean wasSilence=silenceInFlight;
                 silenceInFlight=false;
                 if(events.preview()){
-                    events.audioDone();
+                    if(!cancelled && ("completed".equals(status) || status.isEmpty()) && previewAudioHeard)events.audioDone();
+                    else fail("试听生成未完成"+(status.isEmpty()?"":"（"+status+"）"));
                     return;
                 }
-                if(!wasSilence && !cancelled)handleToolCalls(resp);
+                if(!wasSilence && !cancelled && ("completed".equals(status) || status.isEmpty()))handleToolCalls(resp);
                 flushReply();
             }
             case "error" -> {
                 JSONObject err=e.optJSONObject("error");
-                String msg=err==null?e.optString("message","unknown_error"):err.optString("message",err.optString("code","unknown_error"));
+                String code=err==null?e.optString("code",""):err.optString("code","");
+                String msg=err==null?e.optString("message","unknown_error"):err.optString("message",code.isEmpty()?"unknown_error":code);
+                if(inFlightCreates>0 && !responseActive){
+                    inFlightCreates--;
+                    requestedGenerations.pollFirst();
+                }
                 if(silenceInFlight){
                     silenceInFlight=false;
                     events.silenceReceipt(silenceRequest,false);
                 }
-                if(!ready)fail("阿里云百炼 · "+msg);
-                else android.util.Log.w("ReceptionistVoice","Qwen error: "+msg);
+                if(!ready || !isRecoverableQwenError(code,msg))fail("阿里云百炼 · "+msg);
+                else{
+                    android.util.Log.w("ReceptionistVoice","Qwen recoverable error: "+msg);
+                    flushReply();
+                }
             }
         }
     }
@@ -226,6 +295,7 @@ class QwenRealtimeEngine extends SocketVoiceEngine {
         for(int i=0;i<output.length() && !ending && !closed;i++){
             JSONObject item=output.optJSONObject(i);
             if(item==null || !"function_call".equals(item.optString("type")))continue;
+            if(!"completed".equals(item.optString("status","completed")))continue;
             String callId=item.optString("call_id");
             String name=item.optString("name");
             if(callId.isBlank() || !handledCalls.add(callId))continue;

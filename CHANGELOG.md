@@ -1,5 +1,36 @@
 # 更新日志 / Changelog
 
+## v2.0.1 — 来电防卡横幅与多引擎稳定性加固 / Call Control & Multi-Engine Hardening (2026-12-23)
+
+### 🇨🇳 中文说明
+- **根治手动拒接后系统来电横幅卡死常驻**：
+  - 响铃悬浮窗与首页兜底卡片升级为 **「上一下二」双排三按钮**（上排通栏 `立即 AI 接管`，下排左红 `拒接` / 右绿 `我自己接听`），锁屏下免解锁直接操作，并增加响铃态顶部 `215dp` 安全区与 `FLAG_SECURE` 防录屏；
+  - `PhoneService` 新增单点拒接（`Call.REJECT_REASON_DECLINED`）、全局 `endRequested` 接听/拒接硬互斥锁、按键静音自动取消抢接（`onSilenceRinger`）、`DISCONNECTING` 即时收尾与 5 秒终态看门狗；
+  - 来电/通话期间绑定 Shizuku 跳过 `capability()` 硬件音频流开闭探测，消除响铃期音频策略抖动。
+- **来电 `0ms` 瞬时无损预连**：
+  - 合法来电进入瞬间并发预连实时语音模型，并将通讯录联系人身份延后至开场指令动态注入，消除通讯录查完后的断线二次握手；拒接或自接时 0ms 立即断连释放并发槽位。
+- **音频跨进程异步化与崩溃静音自愈**：
+  - `CallLine` 推流与清空改为独立工作队列，`AudioUserService.stop` 移出全局同步锁，彻底消除主线程跨进程阻塞 ANR 风险；持久化本应用静音标记，异常重启重绑时自动恢复机主麦克风。
+- **五大语音引擎与隐私边界加固**：
+  - 修复字节豆包否定句/疑问句误触发挂断与关闭帧丢失；
+  - 修复阿里百炼取消轮次残余音频漏播、指导代次竞态与会话错误吞没；
+  - 修复小米 MiMo 建连超时假死、HTTP 无限等待、连续说话跨段 ASR 历史丢失与建连缓存语音误打断开场白；
+  - 修复 Gemini Live 迟到转写锁死静音追问；
+  - 禁止智能胶囊跨服务商回退上传实时字幕，补齐自定义 `https://` Base URL 继承、跨站重定向关闭、自管理 VoIP 双通话避让与港澳台无规范化号码通讯录匹配（全量 **262/262** 单元测试通过）。
+
+### 🇬🇧 English Release Notes
+- **Fixed Orphaned System Incoming-Call Banner on Manual Reject**:
+  - Upgraded the ringing triage overlay & fallback home card to a **2-row 3-button layout** (full-width `Take Over with AI` on top; `Decline` bottom-left & `Answer Myself` bottom-right), operable directly on lock screen with `FLAG_SECURE` and a `215dp` top banner safe zone;
+  - Added `endRequested` answer/reject mutex, `Call.REJECT_REASON_DECLINED`, `onSilenceRinger()` auto-pickup suppression, immediate `DISCONNECTING` teardown, 5s terminal watchdog, and zero hardware audio probing during active ringing.
+- **0ms Instant Lossless Model Prewarm**:
+  - Prewarms the voice session immediately on `onCallAdded` and refines caller contact status in-place without tearing down or reconnecting the socket.
+- **Async Audio IPC & Crash Mic Self-Healing**:
+  - Moved `CallLine` PCM playback IPC off the main thread, moved `Session.close()` outside `AudioUserService` monitor lock, and added crash-safe microphone mute restoration.
+- **Multi-Engine & Privacy Hardening**:
+  - Fixed Doubao negation/question false-positive hangups & graceful close frames, Qwen cancelled `response_id` audio bleed & stale finish race, MiMo connect-timeout hang, multi-utterance ASR history retention & historical replay false barge-in, Gemini late `inputTranscription` silence-prompt wedge, `QuickChips` cross-provider isolation + custom HTTPS Base URL inheritance, VoIP dual-call visibility, and Macau/Taiwan unnormalized contact matching (**262/262** unit tests passing).
+
+---
+
 ## v2.0.0 — 开源正式版 / Open-Source Release (2026-12-01)
 
 ### 🇨🇳 中文说明

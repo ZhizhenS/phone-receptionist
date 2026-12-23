@@ -169,6 +169,21 @@ final class Config {
      */
     int overlayY(int fallback){return prefs.getInt("overlayYMid",fallback);}
     void saveOverlayY(int y){prefs.edit().putInt("overlayYMid",y).apply();}
+    void markMicMutedByApp(boolean originalMuted,String callKey,long timestampMs){
+        if(callKey==null || callKey.isEmpty())return;
+        prefs.edit().putBoolean("micMutedByApp",true).putBoolean("micOriginalMuted",originalMuted)
+                .putString("micCallKey",callKey).putLong("micMutedAtMs",timestampMs).apply();
+    }
+    void clearMicMutedByApp(){
+        if(prefs.getBoolean("micMutedByApp",false)){
+            prefs.edit().remove("micMutedByApp").remove("micOriginalMuted")
+                    .remove("micCallKey").remove("micMutedAtMs").apply();
+        }
+    }
+    boolean micMutedByApp(){return prefs.getBoolean("micMutedByApp",false);}
+    boolean micOriginalMuted(){return prefs.getBoolean("micOriginalMuted",false);}
+    String micCallKey(){return prefs.getString("micCallKey","");}
+    long micMutedAtMs(){return prefs.getLong("micMutedAtMs",0L);}
 
     private SecretKey secret(String provider, boolean create) throws GeneralSecurityException, IOException {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");

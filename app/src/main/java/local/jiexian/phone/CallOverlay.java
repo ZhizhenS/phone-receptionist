@@ -141,7 +141,7 @@ final class CallOverlay implements ComponentCallbacks {
     private int touchSlop;
     private int cardWidth,windowWidth,windowHeight,preferredY;
     private ScrollView viewport;
-    private boolean added,inputFocused,imeShown,drawing;
+    private boolean added,inputFocused,imeShown,drawing,ringingStage=true;
     private OnBackInvokedDispatcher backDispatcher;
     private final OnBackInvokedCallback back=this::releaseInput;
     private final Runnable dismissInput=this::releaseInput;
@@ -153,7 +153,7 @@ final class CallOverlay implements ComponentCallbacks {
     private LinearLayout card,split,talk,coaching,actionRow,captionBox;
     private TextView capsule,badge,number,phaseText,empty;
     private ChipRow chips;
-    private Button aiTakeover,answerSelf,mic,take,send;
+    private Button aiTakeover,rejectCall,answerSelf,mic,take,send;
     private CaptionScroll captionScroll;
     private EditText guideText;
     private String state="",captionsShown,draftCall="";
@@ -163,7 +163,9 @@ final class CallOverlay implements ComponentCallbacks {
     private final class Root extends FrameLayout {
         Root(Context c){super(c);}
         @Override protected void onMeasure(int widthSpec,int heightSpec){
-            int limit=Math.max(1,windowHeight-bottomReserve()-dp(36));
+            int topGuard=ringingStage?dp(215):dp(36);
+            int bottomGuard=ringingStage?dp(24):bottomReserve();
+            int limit=Math.max(1,windowHeight-topGuard-bottomGuard);
             if(MeasureSpec.getMode(heightSpec)!=MeasureSpec.UNSPECIFIED)limit=Math.min(limit,MeasureSpec.getSize(heightSpec));
             super.onMeasure(widthSpec,MeasureSpec.makeMeasureSpec(limit,MeasureSpec.AT_MOST));
         }
@@ -243,8 +245,18 @@ final class CallOverlay implements ComponentCallbacks {
         int max=Math.max(0,windowHeight-viewHeight-bottom);
         return Math.min(max,Math.max(top,y));
     }
+    static int topFloor(boolean ringing,int ringTopPx,int normalTopPx){
+        return ringing?ringTopPx:normalTopPx;
+    }
+    static int clampRingingY(int y,int windowHeight,int viewHeight,int ringTopPx,int bottomPx){
+        int hardTop=Math.min(ringTopPx,Math.max(0,windowHeight-viewHeight));
+        return Math.max(hardTop,clampY(y,windowHeight,viewHeight,ringTopPx,bottomPx));
+    }
     private int bottomReserve(){return dp(collapsed?96:156);}
-    private int clamped(int y,int height){return clampY(y,windowHeight,height,dp(36),bottomReserve());}
+    private int clamped(int y,int height){
+        if(ringingStage)return clampRingingY(y,windowHeight,height,dp(215),bottomReserve());
+        return clampY(y,windowHeight,height,dp(36),bottomReserve());
+    }
     private void measurePosition(){
         int width=collapsed?windowWidth:params.width;
         int mode=collapsed?View.MeasureSpec.AT_MOST:View.MeasureSpec.EXACTLY;
@@ -260,7 +272,8 @@ final class CallOverlay implements ComponentCallbacks {
     @SuppressWarnings("deprecation") // Lock-screen visibility remains subject to system policy.
     private int flags(){
         int base=WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL|WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                |WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED|WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+                |WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED|WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                |WindowManager.LayoutParams.FLAG_SECURE;
         return inputFocused?base|WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
                 :base|WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
     }
@@ -397,13 +410,17 @@ final class CallOverlay implements ComponentCallbacks {
         phaseText=ui.text("",13.5f,BODY,false);phaseText.setPadding(0,dp(8),0,dp(2));phaseText.setMaxLines(2);
         phaseText.setEllipsize(TextUtils.TruncateAt.END);bar.addView(phaseText,wide());
 
-        // Stage one: while it rings, only two equal, large split buttons.
-        split=ui.row();
+        // Stage one: while it rings, a full-width hero AI button on top, and left-reject / right-answer below.
+        split=ui.column();
         LinearLayout.LayoutParams pl=wide();pl.topMargin=dp(12);card.addView(split,pl);
         aiTakeover=big(ui.button("立即 AI 接管",Tone.PRIMARY,()->{PhoneService s=boundService();if(s!=null)s.action("answer",callId);}));
-        split.addView(aiTakeover,new LinearLayout.LayoutParams(0,-2,1));
-        answerSelf=big(ui.button("我自己接听",Tone.GO,()->{PhoneService s=boundService();if(s!=null)s.action("self",callId);}));
-        LinearLayout.LayoutParams ol=new LinearLayout.LayoutParams(0,-2,1);ol.leftMargin=dp(10);split.addView(answerSelf,ol);
+        split.addView(aiTakeover,wide());
+        LinearLayout bottomRow=ui.row();
+        LinearLayout.LayoutParams brl=wide();brl.topMargin=dp(10);split.addView(bottomRow,brl);
+        rejectCall=subBig(ui.button("拒接",Tone.DANGER_SOLID,()->{PhoneService s=boundService();if(s!=null)s.action("reject",callId);}));
+        bottomRow.addView(rejectCall,new LinearLayout.LayoutParams(0,-2,1));
+        answerSelf=subBig(ui.button("我自己接听",Tone.GO,()->{PhoneService s=boundService();if(s!=null)s.action("self",callId);}));
+        LinearLayout.LayoutParams ol=new LinearLayout.LayoutParams(0,-2,1);ol.leftMargin=dp(10);bottomRow.addView(answerSelf,ol);
 
         capsule=ui.text("",14,INK,true);capsule.setSingleLine(true);capsule.setGravity(Gravity.CENTER);
         capsule.setPadding(dp(14),dp(10),dp(14),dp(10));capsule.setElevation(dp(8));capsule.setMinHeight(dp(44));
@@ -469,10 +486,15 @@ final class CallOverlay implements ComponentCallbacks {
         b.setTextSize(13);b.setMinHeight(dp(32));b.setMinimumHeight(dp(32));b.setPadding(dp(11),dp(4),dp(11),dp(4));
         return b;
     }
-    /** Stage-one split button: 52dp tall, large single-line text, easy to hit while the phone rings. */
+    /** Stage-one hero button: 54dp tall, large single-line text, easy to hit while the phone rings. */
     private Button big(Button b){
-        b.setMinHeight(dp(52));b.setMinimumHeight(dp(52));b.setTextSize(16.5f);b.setSingleLine(true);
-        b.setEllipsize(TextUtils.TruncateAt.END);b.setPadding(dp(8),dp(10),dp(8),dp(10));
+        b.setMinHeight(dp(54));b.setMinimumHeight(dp(54));b.setTextSize(16.5f);b.setSingleLine(true);
+        b.setEllipsize(TextUtils.TruncateAt.END);b.setPadding(dp(12),dp(10),dp(12),dp(10));
+        return b;
+    }
+    private Button subBig(Button b){
+        b.setMinHeight(dp(50));b.setMinimumHeight(dp(50));b.setTextSize(15.5f);b.setSingleLine(true);
+        b.setEllipsize(TextUtils.TruncateAt.END);b.setPadding(dp(8),dp(9),dp(8),dp(9));
         return b;
     }
     /** Status-coloured outline over a white card; the elevation adds a soft shadow underneath. */
@@ -520,6 +542,7 @@ final class CallOverlay implements ComponentCallbacks {
         if(service!=null)render(service,splitStage(service.ringing(),service.running()));
     }
     void render(PhoneService service,boolean ring){
+        ringingStage=ring;
         boolean available=!ring && service.coachingAvailable();
         drawing=true;
         try{

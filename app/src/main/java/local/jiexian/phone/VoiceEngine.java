@@ -35,6 +35,7 @@ interface VoiceEngine {
         open(connectTimeoutMs,temporaryKey);
     }
     void greet();
+    default void updateCallerContext(String context){}
     default void awaitCallAudio(boolean waiting){}
     void speak(String instruction);
     boolean guide(String text);

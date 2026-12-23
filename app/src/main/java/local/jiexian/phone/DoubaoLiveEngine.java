@@ -39,11 +39,19 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
     }
 
     private final PcmResampler inputConverter=new PcmResampler(24000,16000);
-    private String sessionId="",silenceRequest="",lastCaller="";
+    private String sessionId="",silenceRequest="",lastCaller="",sessionCallerContext="",pendingSpeakInstruction=null,activeReplyId="",latestQuestionId="";
     private final StringBuilder captions=new StringBuilder(),currentAgent=new StringBuilder(),currentCaller=new StringBuilder();
-    private boolean sessionReady,silenceInFlight,previewCompleted;
-    private int silenceSeq,finishSeq;
-    private static final Pattern CLOSING_REPLY=Pattern.compile("先挂了|先挂断|挂电话|挂了吧|再见|不需要.{0,6}谢谢|不要再打");
+    private final java.util.Set<String> invalidatedReplyIds=new java.util.HashSet<>();
+    private volatile boolean sessionReady;
+    private boolean silenceInFlight,previewCompleted,turnInterrupted,replyStreaming,hasUnansweredAsr;
+    private int silenceSeq,finishSeq,turnGeneration,activeTurnGeneration,staleStreamsToDrain;
+    private static final int MAX_GUNZIP_BYTES=2*1024*1024;
+    private static final Pattern NEGATED_HANGUP=Pattern.compile("(?:别|不要|不用|先别|切勿|莫)[^，。！？,.!?]{0,4}(?:挂电话|挂断|挂了)|不需要(?:客气|谢|多礼|这么客气)");
+    private static final Pattern EXPLICIT_CLOSING=Pattern.compile(
+            "(?:(?:这边|那我|我就|我先)?(?:先挂了|先挂断了|挂了哈|挂了吧|先挂电话了)[。！!~～哈吧呀]*$"
+            +"|(?:不需要|不用了)[，,、 ]*(?:谢谢|多谢)?[，,、 ]*(?:再见|拜拜|先挂了)[。！!~～]*$"
+            +"|(?:好的|收到|明白|记下了)[^。！？!?]{0,12}(?:再见|拜拜|先挂了)[。！!~～]*$"
+            +"|请?(?:不要|别)再打(?:过来|来了|电话)?[了。！!~～]*$)");
     private static final Pattern CAT_COLLECT=Pattern.compile("催收|逾期|欠款|还款|违约");
     private static final Pattern CAT_HARASS=Pattern.compile("贷款|额度|授信|理财|保险|办卡|优惠|回馈|课程|买房|商铺|推销|营销|推广");
     private static final Pattern CAT_DELIVERY=Pattern.compile("快递|顺丰|京东|菜鸟|驿站|丰巢|外卖|美团|饿了么|骑手|取件|派件|快件|闪送|放在");
@@ -122,6 +130,7 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
         }
 
         int eventId=0;
+        if((flags&0x03)!=0 && buf.remaining()>=4)buf.getInt(); // optional sequence number
         if((flags&FLAG_WITH_EVENT)!=0 && buf.remaining()>=4)eventId=buf.getInt();
         String id="";
         if(buf.remaining()>=4){
@@ -154,13 +163,17 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
         try(GZIPInputStream in=new GZIPInputStream(new ByteArrayInputStream(compressed));
             ByteArrayOutputStream out=new ByteArrayOutputStream()){
             byte[] tmp=new byte[1024];
-            int n;
-            while((n=in.read(tmp))>=0)out.write(tmp,0,n);
+            int n,total=0;
+            while((n=in.read(tmp))>=0){
+                total+=n;
+                if(total>MAX_GUNZIP_BYTES)throw new IOException("Doubao GZIP frame exceeds limit");
+                out.write(tmp,0,n);
+            }
             return out.toByteArray();
         }
     }
 
-    private WebSocket activeSocket;
+    private volatile WebSocket activeSocket;
 
     @Override public void open(int ms,String temporaryKey){
         if(resolvedAppId().isEmpty()){
@@ -198,6 +211,7 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
 
     private void startSession()throws JSONException{
         sessionId=UUID.randomUUID().toString();
+        sessionCallerContext=currentCallerContext();
         String systemRole=instructions()+(events.preview()?"":"\n机主偏好："+rules()
                 +"\n【结束通话约定】本通道无工具调用：当确认为推销骚扰、催收，或已记清配送/取件信息准备结束，或机主指示挂断时，请用简短自然的口吻说一句结束语（例如「不需要，谢谢，再见」「好的收到，这边先挂了」）来结束本通电话。");
         JSONObject payload=obj(
@@ -214,15 +228,32 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
         sendBinary(encodeSessionEvent(MSG_CLIENT_FULL,EVT_START_SESSION,sessionId,payload.toString().getBytes(StandardCharsets.UTF_8),true));
     }
 
+    @Override public void updateCallerContext(String context){
+        super.updateCallerContext(context);
+    }
+
     @Override public void speak(String instruction){
-        if(!sessionReady || closed)return;
+        if(closed)return;
+        if(!sessionReady){
+            pendingSpeakInstruction=instruction;
+            return;
+        }
+        pendingSpeakInstruction=null;
         try{
             if(events.preview()){
                 JSONObject hello=obj("content",events.previewTarget().isEmpty()?greeting():events.previewTarget());
                 sendBinary(encodeSessionEvent(MSG_CLIENT_FULL,EVT_SAY_HELLO,sessionId,hello.toString().getBytes(StandardCharsets.UTF_8),true));
             }else if(instruction!=null && instruction.contains("开场白")){
-                JSONObject hello=obj("content",greeting());
-                sendBinary(encodeSessionEvent(MSG_CLIENT_FULL,EVT_SAY_HELLO,sessionId,hello.toString().getBytes(StandardCharsets.UTF_8),true));
+                if("尚未确定".equals(sessionCallerContext) && !"尚未确定".equals(currentCallerContext())){
+                    sessionCallerContext=currentCallerContext();
+                    String syncPrompt="【来电身份更新：本通电话通讯录判断为「"+sessionCallerContext+"」，机主偏好："+JSONObject.quote(rules())
+                            +"】现在请只原样说出这句开场白，不要多说任何其他内容："+JSONObject.quote(greeting());
+                    JSONObject query=obj("content",syncPrompt);
+                    sendBinary(encodeSessionEvent(MSG_CLIENT_FULL,EVT_CHAT_TEXT_QUERY,sessionId,query.toString().getBytes(StandardCharsets.UTF_8),true));
+                }else{
+                    JSONObject hello=obj("content",greeting());
+                    sendBinary(encodeSessionEvent(MSG_CLIENT_FULL,EVT_SAY_HELLO,sessionId,hello.toString().getBytes(StandardCharsets.UTF_8),true));
+                }
             }else{
                 JSONObject query=obj("content",instruction);
                 sendBinary(encodeSessionEvent(MSG_CLIENT_FULL,EVT_CHAT_TEXT_QUERY,sessionId,query.toString().getBytes(StandardCharsets.UTF_8),true));
@@ -256,6 +287,7 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
             if(!sendBinary(encodeSessionEvent(MSG_CLIENT_FULL,EVT_CHAT_TEXT_QUERY,sessionId,body.toString().getBytes(StandardCharsets.UTF_8),true)))
                 return false;
             resumeConversation();
+            invalidateActiveReply(true);
             appendCaption("机主指导",trimmed,false);
             events.guideAccepted(trimmed);
             return true;
@@ -300,6 +332,58 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
         events.captions(captions.toString(),lastCaller);
     }
 
+    private void invalidateActiveReply(boolean fromGuide){
+        turnGeneration++;
+        turnInterrupted=true;
+        currentAgent.setLength(0);
+        if(!activeReplyId.isEmpty()){
+            invalidatedReplyIds.add(activeReplyId);
+            activeReplyId="";
+        }
+        if(!latestQuestionId.isEmpty()){
+            invalidatedReplyIds.add(latestQuestionId);
+            latestQuestionId="";
+        }
+        if(replyStreaming || hasUnansweredAsr){
+            staleStreamsToDrain++;
+            replyStreaming=false;
+            hasUnansweredAsr=false;
+        }
+    }
+    private void observeQuestionId(String qid){
+        if(qid==null || qid.isEmpty())return;
+        if(!latestQuestionId.isEmpty() && !latestQuestionId.equals(qid)){
+            invalidatedReplyIds.add(latestQuestionId);
+        }
+        latestQuestionId=qid;
+    }
+
+    private boolean acceptAgentJson(JSONObject json){
+        String qid=json.optString("question_id","");
+        String rid=json.optString("reply_id",qid);
+        if((!qid.isEmpty() && invalidatedReplyIds.contains(qid)) || (!rid.isEmpty() && invalidatedReplyIds.contains(rid))){
+            return false;
+        }
+        hasUnansweredAsr=false;
+        if(!rid.isEmpty()){
+            if(!rid.equals(activeReplyId)){
+                activeReplyId=rid;
+                staleStreamsToDrain=0;
+                activeTurnGeneration=turnGeneration;
+                turnInterrupted=false;
+            }
+            replyStreaming=true;
+            return !turnInterrupted && activeTurnGeneration==turnGeneration;
+        }
+        if(staleStreamsToDrain>0)return false;
+        if(!replyStreaming){
+            activeTurnGeneration=turnGeneration;
+            turnInterrupted=false;
+            replyStreaming=true;
+        }
+        return !turnInterrupted && activeTurnGeneration==turnGeneration;
+    }
+
     void handleFrame(Frame frame)throws Exception{
         if(frame.msgType()==MSG_SERVER_ERROR){
             fail("字节豆包 · 错误("+frame.errorCode()+") "+frame.payloadText());
@@ -308,22 +392,59 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
         switch(frame.eventId()){
             case EVT_CONNECTION_STARTED -> startSession();
             case EVT_CONNECTION_FAILED -> fail("字节豆包 · 鉴权或建连失败："+frame.payloadText());
-            case EVT_SESSION_STARTED -> {sessionReady=true;connected();}
-            case EVT_SESSION_FAILED -> fail("字节豆包 · 会话启动失败："+frame.payloadText());
+            case EVT_SESSION_STARTED -> {
+                if(!frame.sessionId().isEmpty() && !frame.sessionId().equals(sessionId))break;
+                sessionReady=true;
+                connected();
+                if(pendingSpeakInstruction!=null){
+                    String pending=pendingSpeakInstruction;
+                    pendingSpeakInstruction=null;
+                    speak(pending);
+                }
+            }
+            case EVT_SESSION_FINISHED -> {
+                if(!frame.sessionId().isEmpty() && !frame.sessionId().equals(sessionId))break;
+                if(!closed && !ending && sessionReady)fail("字节豆包 · 会话已结束");
+            }
+            case EVT_SESSION_FAILED,599 -> fail("字节豆包 · 会话异常："+frame.payloadText());
             case EVT_TTS_RESPONSE -> {
-                if(!ending && frame.payload().length>0){
+                if(!ending && staleStreamsToDrain==0 && frame.payload().length>0){
+                    replyStreaming=true;
                     events.play(frame.payload(),silenceInFlight?silenceRequest:"");
                 }
             }
             case EVT_TTS_SENTENCE_START -> {
-                String txt=new JSONObject(frame.payloadText()).optString("text");
+                JSONObject json=new JSONObject(frame.payloadText());
+                if(!acceptAgentJson(json))break;
+                String txt=json.optString("text");
                 if(!txt.isEmpty())appendCaption("代接",txt,false);
             }
             case EVT_CHAT_RESPONSE -> {
-                String txt=new JSONObject(frame.payloadText()).optString("content");
+                JSONObject json=new JSONObject(frame.payloadText());
+                if(!acceptAgentJson(json))break;
+                String txt=json.optString("content");
                 if(!txt.isEmpty())appendCaption("代接",txt,true);
             }
             case EVT_TTS_ENDED -> {
+                String payloadTxt=frame.payloadText();
+                if(!payloadTxt.isEmpty() && payloadTxt.trim().startsWith("{")){
+                    JSONObject endJson=new JSONObject(payloadTxt);
+                    String endRid=endJson.optString("reply_id",endJson.optString("question_id",""));
+                    if(!endRid.isEmpty() && invalidatedReplyIds.contains(endRid)){
+                        if(staleStreamsToDrain>0)staleStreamsToDrain--;
+                        replyStreaming=false;
+                        currentAgent.setLength(0);
+                        break;
+                    }
+                }
+                if(staleStreamsToDrain>0){
+                    staleStreamsToDrain--;
+                    replyStreaming=false;
+                    currentAgent.setLength(0);
+                    break;
+                }
+                replyStreaming=false;
+                activeReplyId="";
                 boolean wasSilence=silenceInFlight;
                 silenceInFlight=false;
                 if(events.preview() && !previewCompleted){
@@ -331,27 +452,52 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
                     events.audioDone();
                     return;
                 }
-                if(!wasSilence && !ending && !closed)maybeFinishFromTurn();
+                if(!wasSilence && !ending && !closed && !turnInterrupted && activeTurnGeneration==turnGeneration){
+                    maybeFinishFromTurn();
+                }
                 currentAgent.setLength(0);
             }
             case EVT_ASR_INFO -> {
+                invalidateActiveReply(false);
+                String payloadTxt=frame.payloadText();
+                if(!payloadTxt.isEmpty() && payloadTxt.trim().startsWith("{")){
+                    observeQuestionId(new JSONObject(payloadTxt).optString("question_id",""));
+                }
+                hasUnansweredAsr=true;
                 if(!events.preview())events.interrupt();
             }
             case EVT_ASR_RESPONSE -> {
                 JSONObject obj=new JSONObject(frame.payloadText());
+                observeQuestionId(obj.optString("question_id",""));
+                hasUnansweredAsr=true;
                 JSONArray results=obj.optJSONArray("results");
                 if(results!=null && results.length()>0){
                     String txt=results.getJSONObject(0).optString("text");
                     if(!txt.isEmpty())appendCaption("来电",txt,false);
                 }
             }
+            case EVT_ASR_ENDED -> {
+                String payloadTxt=frame.payloadText();
+                if(!payloadTxt.isEmpty() && payloadTxt.trim().startsWith("{")){
+                    observeQuestionId(new JSONObject(payloadTxt).optString("question_id",""));
+                }
+                hasUnansweredAsr=true;
+            }
         }
+    }
+
+    static boolean isExplicitClosingReply(String agentText,String callerContext){
+        if(agentText==null || "通讯录熟人".equals(callerContext))return false;
+        String agent=agentText.trim();
+        if(agent.isEmpty() || agent.endsWith("?") || agent.endsWith("？") || agent.matches(".*[吗呢][。！! ]*$"))return false;
+        if(NEGATED_HANGUP.matcher(agent).find())return false;
+        return EXPLICIT_CLOSING.matcher(agent).find();
     }
 
     private void maybeFinishFromTurn(){
         String agent=currentAgent.toString().trim();
         String caller=lastCaller.trim();
-        if(caller.isEmpty() || agent.isEmpty() || !CLOSING_REPLY.matcher(agent).find())return;
+        if(caller.isEmpty() || !isExplicitClosingReply(agent,currentCallerContext()))return;
         String combined=caller+" "+agent;
         String category=CAT_COLLECT.matcher(combined).find()?"催收"
                 :CAT_HARASS.matcher(combined).find()?"骚扰"
@@ -365,15 +511,20 @@ class DoubaoLiveEngine extends SocketVoiceEngine {
 
     @Override public void close(){
         if(closed)return;
-        if(activeSocket!=null){
-            try{
-                if(sessionReady && !sessionId.isEmpty()){
-                    activeSocket.send(ByteString.of(encodeSessionEvent(MSG_CLIENT_FULL,EVT_FINISH_SESSION,sessionId,"{}".getBytes(StandardCharsets.UTF_8),true)));
-                }
-                activeSocket.send(ByteString.of(encodeConnectionEvent(EVT_FINISH_CONNECTION,"{}")));
-            }catch(Exception ignored){}
-        }
+        final WebSocket ws=activeSocket;
         sessionReady=false;
-        super.close();
+        pendingSpeakInstruction=null;
+        if(ws==null){
+            super.close();
+            return;
+        }
+        try{
+            if(!sessionId.isEmpty()){
+                ws.send(ByteString.of(encodeSessionEvent(MSG_CLIENT_FULL,EVT_FINISH_SESSION,sessionId,"{}".getBytes(StandardCharsets.UTF_8),true)));
+            }
+            ws.send(ByteString.of(encodeConnectionEvent(EVT_FINISH_CONNECTION,"{}")));
+        }catch(Exception ignored){}
+        finishSocket(true);
+        main.postDelayed(ws::cancel,1500);
     }
 }

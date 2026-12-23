@@ -20,9 +20,9 @@ import java.util.Locale;
 public final class MainActivity extends Screen {
     private TextView engineBadge,audioPill,contactsPill,keyPill,overlayPill,lineStatus,autoSubtitle,armNote;
     private TextView callBadge,callText,captionsEmpty;
-    private Button contacts,lineRegion,grant,keyButton,overlayGrant,arm,manual,answerSelf,take,mic,sendGuide;
+    private Button contacts,lineRegion,grant,keyButton,overlayGrant,arm,manual,rejectBtn,answerSelf,take,mic,sendGuide;
     private LinearLayout permissionBox,callCard,ringRow,actionRow,coaching,captionBox,history;
-    private String renderedCallId="";
+    private String renderedCallId="",setupNotice="";
     private CaptionScroll captionScroll;
     private EditText guideText;
     private String draftCall="";
@@ -103,16 +103,23 @@ public final class MainActivity extends Screen {
         sendGuide=button(null,"发送",Tone.PRIMARY,this::sendGuide);
         send.addView(sendGuide,new LinearLayout.LayoutParams(-2,-2));
 
-        // Ringing fallback (overlay not permitted): the same split as the overlay, AI left, myself right.
-        ringRow=row(callCard);((LinearLayout.LayoutParams)ringRow.getLayoutParams()).topMargin=dp(12);
+        // Ringing fallback (overlay not permitted): hero AI button on top, left-reject / right-answer below.
+        ringRow=column();
+        LinearLayout.LayoutParams rlp=wide();rlp.topMargin=dp(12);callCard.addView(ringRow,rlp);
         manual=button(null,"立即 AI 接管",Tone.PRIMARY,()->{});
         bindAction(manual,"answer");
         manual.setMinHeight(dp(54));manual.setTextSize(16.5f);manual.setSingleLine(true);
-        ringRow.addView(manual,new LinearLayout.LayoutParams(0,-2,1));gap(ringRow,10);
+        ringRow.addView(manual,wide());
+        LinearLayout bottomRing=row(null);
+        LinearLayout.LayoutParams brlp=wide();brlp.topMargin=dp(10);ringRow.addView(bottomRing,brlp);
+        rejectBtn=button(null,"拒接",Tone.DANGER_SOLID,()->{});
+        bindAction(rejectBtn,"reject");
+        rejectBtn.setMinHeight(dp(50));rejectBtn.setTextSize(15.5f);rejectBtn.setSingleLine(true);
+        bottomRing.addView(rejectBtn,new LinearLayout.LayoutParams(0,-2,1));gap(bottomRing,10);
         answerSelf=button(null,"我自己接听",Tone.GO,()->{});
         bindAction(answerSelf,"self");
-        answerSelf.setMinHeight(dp(54));answerSelf.setTextSize(16.5f);answerSelf.setSingleLine(true);
-        ringRow.addView(answerSelf,new LinearLayout.LayoutParams(0,-2,1));
+        answerSelf.setMinHeight(dp(50));answerSelf.setTextSize(15.5f);answerSelf.setSingleLine(true);
+        bottomRing.addView(answerSelf,new LinearLayout.LayoutParams(0,-2,1));
         actionRow=row(callCard);((LinearLayout.LayoutParams)actionRow.getLayoutParams()).topMargin=dp(12);
         actionRow.setGravity(Gravity.CENTER_VERTICAL);
         mic=button(null,"",Tone.NEUTRAL,()->{if(PhoneService.current!=null)PhoneService.current.toggleMicMute();});
@@ -153,8 +160,9 @@ public final class MainActivity extends Screen {
         overlayGrant=button(permissionBox,"开启通话悬浮窗",Tone.WARN,this::openOverlaySettings);
         LinearLayout quickTools=row(box);((LinearLayout.LayoutParams)quickTools.getLayoutParams()).topMargin=dp(10);
         Button oneTap=small(null,"⚡ 一键配齐防杀与悬浮窗",Tone.TONAL,()->{
-            lineStatus.setText("正在通过 Shizuku / Root 自动配置系统权限…");
-            LineAccess.oneTapSetup(this,msg->{lineStatus.setText(msg);render();});
+            setupNotice="正在通过 Shizuku / Root 自动配置系统权限…";
+            lineStatus.setText(setupNotice);
+            LineAccess.oneTapSetup(this,msg->{setupNotice=msg;render();});
         });
         quickTools.addView(oneTap,weight(1));gap(quickTools,8);
         Button diag=small(null,"机型线路自检",Tone.OUTLINE,()->LineAccess.runDiagnostics(info->{
@@ -227,7 +235,8 @@ public final class MainActivity extends Screen {
         restyle(audioPill,lineReady?"● 电话音频 · 就绪":"● 电话音频 · 未就绪",lineReady?GREEN:AMBER,lineReady?GREEN_SOFT:AMBER_SOFT);
         restyle(contactsPill,permitted?"● 通讯录 · 已授权":"● 通讯录 · 未授权",permitted?GREEN:AMBER,permitted?GREEN_SOFT:AMBER_SOFT);
         restyle(keyPill,"● "+name+" · "+(keyed?"已保存":"待填写"),keyed?GREEN:AMBER,keyed?GREEN_SOFT:AMBER_SOFT);
-        lineStatus.setText(LineAccess.status+(permitted?"":" · 未授通讯录时仅可手动代接"));
+        String baseStatus=setupNotice.isEmpty()?LineAccess.status:(LineAccess.status+" · "+setupNotice);
+        lineStatus.setText(baseStatus+(permitted?"":" · 未授通讯录时仅可手动代接"));
         lineStatus.setTextColor(lineReady?MUTED:AMBER);
         grant.setVisibility(lineReady?View.GONE:View.VISIBLE);
         contacts.setVisibility(permitted?View.GONE:View.VISIBLE);

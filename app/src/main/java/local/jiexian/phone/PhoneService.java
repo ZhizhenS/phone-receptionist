@@ -25,12 +25,80 @@ public final class PhoneService extends InCallService {
     }
     private String id="",text="",lastCaller="",phase="";
     private boolean saved,answerSent,audioStarted,test,endRequested,disconnecting,ringerSilenced;
+    static final class EndSweepGate {
+        private boolean terminalObserved;
+        private boolean consumedForEpoch;
+        private boolean frozenAtUnbind;
+
+        void onNewCallAdded() {
+            terminalObserved = false;
+            consumedForEpoch = false;
+            frozenAtUnbind = false;
+        }
+
+        void onRealTerminalObserved() {
+            if (!frozenAtUnbind && !consumedForEpoch) {
+                terminalObserved = true;
+            }
+        }
+
+        boolean tryConsume(boolean allCallsEnded) {
+            if (!terminalObserved || consumedForEpoch || !allCallsEnded) {
+                return false;
+            }
+            consumedForEpoch = true;
+            terminalObserved = false;
+            return true;
+        }
+
+        boolean onPreUnbind(boolean knownCallAlreadyTerminal, boolean allCallsEnded) {
+            if (!allCallsEnded) {
+                terminalObserved = false;
+                consumedForEpoch = true;
+                frozenAtUnbind = true;
+                return false;
+            }
+            if (!frozenAtUnbind && !consumedForEpoch && knownCallAlreadyTerminal) {
+                terminalObserved = true;
+            }
+            frozenAtUnbind = true;
+            return tryConsume(true);
+        }
+
+        boolean onDestroy(boolean preUnbindKnownCallTerminal, boolean allCallsEnded) {
+            if (!allCallsEnded) {
+                terminalObserved = false;
+                consumedForEpoch = true;
+                frozenAtUnbind = true;
+                return false;
+            }
+            if (!frozenAtUnbind && !consumedForEpoch && preUnbindKnownCallTerminal) {
+                terminalObserved = true;
+            }
+            frozenAtUnbind = true;
+            return tryConsume(true);
+        }
+    }
+    private final EndSweepGate endSweepGate=new EndSweepGate();
+    private final java.util.Set<Call> observedCalls=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private final Call.Callback callEndObserver=new Call.Callback(){
+        @Override public void onStateChanged(Call call,int state){
+            if(state==Call.STATE_DISCONNECTING || state==Call.STATE_DISCONNECTED){
+                endSweepGate.onRealTerminalObserved();
+            }
+        }
+        @Override public void onCallDestroyed(Call call){
+            if(observedCalls.remove(call))call.unregisterCallback(this);
+        }
+    };
     private SilenceMonitor silence;
     private DisconnectRetry backup;
     private boolean handback;
     private final Runnable endWatchdog=()->{
-        if(target!=null && (endRequested || disconnecting || alreadyDisconnecting(this.outcome.sent,target.getDetails().getState())))
+        if(target!=null && (endRequested || disconnecting || alreadyDisconnecting(this.outcome.sent,target.getDetails().getState()))){
+            endSweepGate.onRealTerminalObserved();
             release(endRequested?"已拒接来电":endReason(target),false);
+        }
     };
     private final MicState mic=new MicState();
     static final class MicState {
@@ -243,7 +311,7 @@ public final class PhoneService extends InCallService {
     boolean matches(String value){return matchesCall(value,activeRecordId());}
     static boolean hasActiveCall(){
         PhoneService s=current;
-        return s!=null && s.target!=null;
+        return s!=null && (s.target!=null || s.hasAnyLiveCall());
     }
     boolean hasLiveCall(){return target!=null;}
     boolean endRequested(){return endRequested;}
@@ -457,6 +525,15 @@ public final class PhoneService extends InCallService {
     }
     @Override public void onCallAdded(Call call){
         super.onCallAdded(call);
+        endSweepGate.onNewCallAdded();
+        LineAccess.requestDialerBannerSweep(false);
+        if(call!=null && observedCalls.add(call)){
+            call.registerCallback(callEndObserver,main);
+            Call.Details cd=call.getDetails();
+            if(cd!=null && (cd.getState()==Call.STATE_DISCONNECTING || cd.getState()==Call.STATE_DISCONNECTED)){
+                endSweepGate.onRealTerminalObserved();
+            }
+        }
         if(target==null && config!=null && config.micMutedByApp()){
             Call.Details incomingDetails=call.getDetails();
             int st=incomingDetails.getState();
@@ -556,9 +633,82 @@ public final class PhoneService extends InCallService {
             });
         },"caller-lookup").start();
     }
+    static boolean isTerminalCallSnapshot(boolean endRequested, boolean disconnecting,
+                                          boolean outcomeSent, int callState) {
+        return endRequested || disconnecting || alreadyDisconnecting(outcomeSent, callState);
+    }
+    private boolean hasKnownRealTerminalCall(){
+        if(target!=null){
+            Call.Details td=target.getDetails();
+            int st=td==null?Call.STATE_NEW:td.getState();
+            if(isTerminalCallSnapshot(endRequested,disconnecting,outcome.sent,st)){
+                return true;
+            }
+        }
+        for(Call c:observedCalls){
+            Call.Details d=c.getDetails();
+            if(d!=null && (d.getState()==Call.STATE_DISCONNECTING || d.getState()==Call.STATE_DISCONNECTED)){
+                return true;
+            }
+        }
+        return false;
+    }
+    private boolean hasAnyLiveCall(){
+        java.util.List<Call> calls;
+        try{calls=getCalls();}
+        catch(RuntimeException unavailable){return true;}
+        if(calls==null)return false;
+        for(Call c:calls){
+            Call.Details d=c.getDetails();
+            if(d!=null && d.getState()!=Call.STATE_DISCONNECTED)return true;
+        }
+        return false;
+    }
+    private boolean hasAnyCompetingCall(){
+        java.util.List<Call> calls;
+        try{calls=getCalls();}
+        catch(RuntimeException unavailable){return true;}
+        if(calls==null)return false;
+        for(Call c:calls){
+            Call.Details d=c.getDetails();
+            if(d!=null && competingCall(d.getState(),d.getCallProperties()))return true;
+        }
+        return false;
+    }
+    private void clearObservedCalls(){
+        for(Call c:new java.util.ArrayList<>(observedCalls)){
+            try{c.unregisterCallback(callEndObserver);}catch(RuntimeException ignored){}
+        }
+        observedCalls.clear();
+    }
+    static boolean shouldConsumePendingEndSweep(boolean hadPendingSweep, boolean hasTarget, boolean hasLiveCalls) {
+        return hadPendingSweep && !hasTarget && !hasLiveCalls;
+    }
     @Override public void onCallRemoved(Call call){
+        if(call!=null && observedCalls.remove(call)){
+            try{call.unregisterCallback(callEndObserver);}catch(RuntimeException ignored){}
+        }
+        endSweepGate.onRealTerminalObserved();
         if(call==target)release(endReason(call),false);
         super.onCallRemoved(call);
+        if(endSweepGate.tryConsume(target==null && !hasAnyLiveCall())){
+            LineAccess.requestDialerBannerSweep(true);
+        }
+    }
+    @Override public boolean onUnbind(Intent intent){
+        // Snapshot real call states and detach observers BEFORE super.onUnbind(intent), because AOSP
+        // InCallService.onUnbind() calls mPhone.internalBringDown() which synthetically marks live calls DISCONNECTED.
+        boolean realTerminalBeforeUnbind=hasKnownRealTerminalCall();
+        boolean competing=hasAnyCompetingCall();
+        clearObservedCalls();
+        if(target!=null && !competing && realTerminalBeforeUnbind){
+            endSweepGate.onRealTerminalObserved();
+            release(endReason(target),false);
+        }
+        if(endSweepGate.onPreUnbind(realTerminalBeforeUnbind,target==null && !competing)){
+            LineAccess.requestDialerBannerSweep(true);
+        }
+        return super.onUnbind(intent);
     }
     private String endReason(Call call){
         DisconnectCause cause=call.getDetails().getDisconnectCause();
@@ -595,6 +745,7 @@ public final class PhoneService extends InCallService {
     private void rejectCurrentCall(){
         if(target==null || endRequested)return;
         endRequested=true;
+        endSweepGate.onRealTerminalObserved();
         outcome.ownerIntervened=true;
         automaticAttempt=false;
         main.removeCallbacks(autoAnswer);
@@ -966,6 +1117,7 @@ public final class PhoneService extends InCallService {
         if(close!=null)audioWorker.execute(()->{close.close();main.post(LineAccess::refresh);});
     }
     private void release(String state,boolean showReason){
+        if(hasKnownRealTerminalCall())endSweepGate.onRealTerminalObserved();
         cancelBackup();main.removeCallbacks(silenceCheck);main.removeCallbacks(endWatchdog);
         main.removeCallbacks(autoAnswer);main.removeCallbacks(lineTimeout);main.removeCallbacks(acceptTimeout);
         main.removeCallbacks(drain);main.removeCallbacks(saveText);
@@ -1023,7 +1175,19 @@ public final class PhoneService extends InCallService {
     }
     @Override public void onDestroy(){
         main.removeCallbacks(deferredInit);
-        if(target!=null)release("电话服务已结束",false);
+        boolean realTerminal=hasKnownRealTerminalCall();
+        boolean competing=hasAnyCompetingCall();
+        clearObservedCalls();
+        boolean targetStoppedNormally=true;
+        if(target!=null){
+            Call.Details td=target.getDetails();
+            int st=td==null?Call.STATE_NEW:td.getState();
+            targetStoppedNormally=isTerminalCallSnapshot(endRequested,disconnecting,outcome.sent,st);
+            release("电话服务已结束",false);
+        }
+        if(endSweepGate.onDestroy(realTerminal && targetStoppedNormally,targetStoppedNormally && !competing)){
+            LineAccess.requestDialerBannerSweep(true);
+        }
         releaseWake();LineAccess.unwatch(accessUpdate);LineAccess.unwatch(overlayUpdate);
         if(current==this){current=null;CallOverlay.serviceGone(this);}
         audioWorker.shutdown();super.onDestroy();

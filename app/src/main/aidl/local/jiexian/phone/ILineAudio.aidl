@@ -12,5 +12,6 @@ interface ILineAudio {
     String setupSystemPermissions() = 8;
     String deviceDiagnostics() = 9;
     String installSelfUpdate(in ParcelFileDescriptor apkFd, long apkSize) = 10;
+    void setDialerBannerSweep(boolean arm) = 11;
     void destroy() = 16777114;
 }

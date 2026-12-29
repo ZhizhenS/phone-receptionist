@@ -21,8 +21,8 @@ android {
         applicationId 'local.jiexian.phone'
         minSdk 34
         targetSdk 36
-        versionCode 45
-        versionName '2.0.3'
+        versionCode 46
+        versionName '2.0.4'
         buildConfigField 'String', 'PRIVATE_UPDATE_URL', escapeJava(privateUpdateUrlVal)
         buildConfigField 'String', 'PRIVATE_UPDATE_TOKEN', escapeJava(privateUpdateTokenVal)
         buildConfigField 'String', 'PRIVATE_UPDATE_CA_B64', escapeJava(privateUpdateCaB64Val)

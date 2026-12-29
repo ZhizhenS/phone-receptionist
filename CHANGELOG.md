@@ -1,5 +1,25 @@
 # 更新日志 / Changelog
 
+## v2.0.4 — 港版澎湃 OS 3 原生拒接超级岛僵尸横幅自愈与冷启动加固 / HyperOS 3 Super Island Stuck Banner Auto-Sweep & Cold-Start Guard (2026-12-29)
+
+### 🇨🇳 中文说明
+- **根治港版澎湃 OS 3 点击原生横幅「拒接」后超级岛来电框卡死常驻**：
+  - 针对港版/国际版 HyperOS 3（如 Xiaomi 17 Ultra `OS3.0.337`）配 Google 原生电话时，在顶部超级岛原生横幅上点击「拒接」会导致 `SystemUI` 超级岛 `VRI[dialer]` 孤儿窗口卡死常驻的系统级兼容缺陷，新增挂断后 `1.5s / 2.8s / 4.8s` 纯温和无损自愈清道夫（`AudioUserService.setDialerBannerSweep`）；
+  - **四重零误伤硬门槛（Fail-Closed）**：必须同时满足 ① 默认电话为 Google/AOSP 电话、② 双卡 `telephony.registry` 全部 `mCallState=0` 且无截断报错、③ `Telecom` `CallsManager` 确认 `mCalls` 与 `Foreground call` 为空、④ `WindowManager` 确认拨号盘无前台/收尾界面且**真实检测到残留的 `SystemUI` 超级岛 `VRI[dialer]` 僵尸窗口**（正常通话结束无残留时直接短路跳过）；
+  - **纯温和无损回收（零 `force-stop`）**：仅在检出僵尸窗口时先后通过 `am kill` 与 Android 14+ 原生 `am stop-app` 温和回收后台驻留进程以触发 `am_uid_stopped` 秒消僵尸横幅，保持 `stopped=false`，不清理任何定时任务、广播或后续来电唤醒。
+- **修复来电冷启动 Shizuku 异步握手竞态闪退**：
+  - 修复 `PhoneService` 随来电冷启动极窄窗口内，Shizuku Binder 已连通但 `attachApplication` 尚未完成时调用 `Shizuku.checkSelfPermission()` / `requestPermission()` 抛出 `IllegalStateException: Not an attached client` 导致进程闪退重拉的问题，并补齐自动延迟重试收敛（全量 **282/282** 单元测试通过）。
+
+### 🇬🇧 English Release Notes
+- **Fixed Orphaned HyperOS 3 Super Island Incoming-Call Banner on Native Decline**:
+  - Added a pure-benign post-call sweeper (`1.5s / 2.8s / 4.8s` after all calls end) on Xiaomi/HyperOS devices to automatically clear orphaned `SystemUI` Super Island `VRI[dialer]` windows left behind when declining a call via Google Dialer's native top heads-up banner;
+  - **4-Gate Fail-Closed Verification**: Triggers strictly when (1) default dialer is Google/AOSP Dialer, (2) all SIMs report `mCallState=0` in non-truncated `telephony.registry`, (3) `Telecom` `mCalls` and `Foreground call` are positively empty, and (4) `WindowManager` confirms no foreground/post-call Dialer Activity is visible while a live non-activity `VRI[dialer]` zombie window remains on screen;
+  - **Zero `force-stop` Side Effects**: Uses benign `am kill` / Android 14+ `am stop-app` (`stopped=false`, preserving all scheduled alarms, jobs, and incoming-call wakeups) to emit `am_uid_stopped` and immediately release the stuck `SystemUI` window.
+- **Cold-Start Shizuku Attachment Race Guard**:
+  - Fixed a cold-start `IllegalStateException: Not an attached client` crash in `LineAccess.granted()` / `request()` when `Shizuku.pingBinder()` becomes true milliseconds before `shizuku_server` finishes client attachment, adding bounded automatic retry recovery (**282/282** unit tests passing).
+
+---
+
 ## v2.0.3 — 私有源 HTTPS 安全热更新通道（公私隔离构建） / Authenticated HTTPS Self-Hosted OTA Updater (2026-12-23)
 
 ### 🇨🇳 中文说明
